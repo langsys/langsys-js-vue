@@ -132,8 +132,9 @@ interface Run {
 }
 
 /**
- * Runs the script as publish.yml does, on a `release` event (the event file), or, with `dryRun`,
- * as announce-dry-run.yml does, reading the release with `gh api`.
+ * Runs the script as publish.yml's release run does, reading back by its tag the release the run
+ * made, or, with `dryRun`, as announce-dry-run.yml does, reading the latest release or a tag. Both
+ * read the release with `gh api`.
  */
 function announce(release: Release | undefined, env: Record<string, string> = {}, dryRun = false): Run {
     const dir = join(runs, String(runCount++));
@@ -159,13 +160,9 @@ function announce(release: Release | undefined, env: Record<string, string> = {}
         html_url: `https://github.com/${REPOSITORY}/releases/tag/${release?.tag}`,
         name: release?.tag,
     };
-    if (dryRun) {
-        writeFileSync(join(dir, 'gh-release.json'), JSON.stringify(object));
-        Object.assign(vars, { GITHUB_EVENT_NAME: 'push', FAKE_GH_RELEASE: join(dir, 'gh-release.json') });
-    } else {
-        writeFileSync(join(dir, 'event.json'), JSON.stringify({ action: 'published', release: object }));
-        Object.assign(vars, { GITHUB_EVENT_NAME: 'release', GITHUB_EVENT_PATH: join(dir, 'event.json') });
-    }
+    writeFileSync(join(dir, 'gh-release.json'), JSON.stringify(object));
+    vars.FAKE_GH_RELEASE = join(dir, 'gh-release.json');
+    if (!dryRun) vars.RELEASE_TAG = release?.tag || 'v0.3.1';
     Object.assign(vars, env);
     const started = Date.now();
     const r = spawnSync('bash', [SCRIPT], { env: vars, encoding: 'utf8', cwd: dir });
@@ -275,6 +272,8 @@ describe('a release is announced once npm lists it', () => {
         expect(run.curlArgs.join('\n')).not.toContain('chat.example.test');
         expectNoSecret(run);
         expect(run.npmCalls).toEqual([`view ${PACKAGE}@0.3.1 version ${NPM_READ}`]);
+        // The release the run made, read back by its tag.
+        expect(run.ghArgs).toEqual(['api', `repos/${REPOSITORY}/releases/tags/v0.3.1`, '--jq', '{release: .}']);
     });
 
     it('control: the same notes pasted into a JSON string give a payload that does not parse', () => {
@@ -471,6 +470,23 @@ describe('an announcement never fails a release', () => {
         expect(run.output).toContain('::warning::The release names no tag');
         expect(run.curlCalls).toBe(0);
     });
+
+    it('a release it cannot read back warns and posts nothing, a tag with no release included', () => {
+        for (const status of ['404', '500']) {
+            const run = announce({ tag: 'v0.3.1', notes: 'n' }, { FAKE_GH_STATUS: status });
+            expect(run.status).toBe(0);
+            expect(run.output).toBe('::warning::The release could not be read with gh api\n');
+            expect(run.curlCalls).toBe(0);
+        }
+    });
+
+    it('with no tag to announce it warns and posts nothing', () => {
+        const run = announce({ tag: 'v0.3.1', notes: 'n' }, { RELEASE_TAG: '' });
+        expect(run.status).toBe(0);
+        expect(run.output).toBe('::warning::No release tag was given to announce\n');
+        expect(run.ghArgs).toBeUndefined();
+        expect(run.curlCalls).toBe(0);
+    });
 });
 
 describe('the dry run', () => {
@@ -581,46 +597,49 @@ describe('the workflows', () => {
     });
 
     it('no workflow hands a step the notes, or the event or context that holds them', () => {
-        // github.event.release.body, toJSON(github.event.release), github.event.release['body'],
-        // toJSON(github) and github['event'] all carry the notes; github.token does not.
-        const notes = /github\s*(\.\s*event|\[|\))|release\.body|\bNOTES\b/i;
+        // github.event.release.body, github.event.pull_request.body and
+        // github.event.head_commit.message (a merge's summary), toJSON(github.event.release),
+        // github.event.release['body'], toJSON(github), github['event'] and a step output named
+        // summary all carry the notes; github.token and github.event_name do not.
+        const notes = /github\s*(\.\s*event\b|\[|\))|release\.body|\bNOTES\b|outputs\.summary/i;
         for (const leak of [
             '${{ github.event.release.body }}',
+            '${{ github.event.pull_request.body }}',
+            '${{ github.event.head_commit.message }}',
             '${{ toJSON(github.event.release) }}',
             "${{ github.event.release['body'] }}",
             '${{ toJSON(github) }}',
             "${{ github['event'] }}",
+            '${{ steps.plan.outputs.summary }}',
         ]) {
             expect(leak).toMatch(notes);
         }
         expect('${{ github.token }}').not.toMatch(notes);
+        expect("${{ github.event_name == 'push' }}").not.toMatch(notes);
         for (const name of ['publish.yml', 'ci.yml', 'announce-dry-run.yml']) {
             expect(workflow(name)).not.toMatch(notes);
         }
     });
 
-    it('publish.yml runs only for a published release, so the script reads the release event', () => {
+    it('publish.yml announces last, after the publish, the tag and the release, never failing the release', () => {
         const publish = workflow('publish.yml');
-        expect(publish.slice(publish.indexOf('\non:'), publish.indexOf('\njobs:'))).toBe(
-            '\non:\n  release:\n    types: [published]\n'
-        );
-    });
-
-    it('publish.yml announces last, after npm publish succeeded, never failing the release', () => {
-        const publish = workflow('publish.yml');
-        const step = announceStep(publish);
-        const steps = publish.slice(publish.indexOf('    steps:\n')).split('\n      - ').slice(1);
+        const release = publish.slice(publish.indexOf('\n  release:\n'));
+        const step = announceStep(release);
+        const steps = release.slice(release.indexOf('    steps:\n')).split('\n      - ').slice(1);
         expect(steps[steps.length - 1]).toBe(step.slice('      - '.length).trimEnd() + '\n');
-        expect(steps[steps.length - 2]).toMatch(/^run: npm publish --provenance\n/);
-        expect(step).toMatch(/\n {8}if: success\(\)\n/);
+        expect(steps[steps.length - 2]).toMatch(/\n {8}run: bash \.github\/scripts\/release-publish\.sh\n/);
+        expect(step).toMatch(/\n {8}if: success\(\) && /);
+        expect(step).not.toMatch(/always\(\)/);
         expect(step).toMatch(/\n {8}continue-on-error: true\n/);
         // The step's limit, not the job's (only a step's honours continue-on-error), longer than the
         // script's five-minute wait for npm.
         const minutes = Number(step.match(/\n {8}timeout-minutes: (\d+)\n/)?.[1]);
         expect(minutes).toBeGreaterThan(5);
-        expect(publish.slice(0, publish.indexOf('    steps:\n'))).not.toContain('timeout-minutes');
+        expect(release.slice(0, release.indexOf('    steps:\n'))).not.toContain('timeout-minutes');
         const env = stepEnv(step);
-        expect(Object.keys(env).sort()).toEqual(['PACKAGE', ...SECRET_NAMES].sort());
+        expect(Object.keys(env).sort()).toEqual(['GH_TOKEN', 'PACKAGE', 'RELEASE_TAG', ...SECRET_NAMES].sort());
+        expect(env.RELEASE_TAG).toBe('${{ steps.plan.outputs.tag }}');
+        expect(env.GH_TOKEN).toBe('${{ github.token }}');
         for (const name of SECRET_NAMES) expect(env[name]).toBe(`\${{ secrets.${name} }}`);
         expectWiredToScript(env);
     });

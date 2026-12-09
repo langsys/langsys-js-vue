@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Announces a release in the Langsys Logs channel in Mattermost (spec REL-1),
 # posting as the `langsys` bot the way the Langsys API posts its own notices.
-# publish.yml runs it once `npm publish` has succeeded; announce-dry-run.yml
-# runs it with DRY_RUN=true, which prints the payload and posts nothing, on
-# every push and pull request against the latest release, and by hand for a tag.
+# publish.yml runs it in the run that releases a merge (spec REL-2), after the
+# npm publish, the tag and the GitHub release; announce-dry-run.yml runs it
+# with DRY_RUN=true, which prints the payload and posts nothing, on every push
+# and pull request against the latest release, and by hand for a tag.
 #
 # Environment:
 #   PACKAGE                    the npm package name
@@ -15,14 +16,15 @@
 #                              and whether npm lists the version; post nothing.
 #                              A dry run is handed whether each secret is set
 #                              (true or false), never its value.
-#   RELEASE_TAG                the release a dry run reads; empty for the latest
+#   RELEASE_TAG                the release to announce: the tag the run made, or
+#                              the one a dry run reads (empty for the latest)
 #   NPM_WAIT_SECONDS           how long to wait for npm to list the version (300)
 #   NPM_POLL_SECONDS           how long to pause between reads (10)
 #
-# The release is the event file's on a `release` event; otherwise the same
-# object, read with `gh api` into a file as {"release": …}, so every run reads
-# release.tag_name and release.body the same way. A tag with no release reads as
-# one with empty notes. The notes go from that file to jq and never through an
+# The release is read back with `gh api` into a file as {"release": …}, by a
+# run and a dry run alike, so both read release.tag_name and release.body the
+# same way. In a dry run, a tag with no release reads as one with empty notes.
+# The notes go from that file to jq and never through an
 # environment variable or a command-line argument: Linux refuses either over
 # 128 KiB, and a release's notes can be longer. jq drops carriage returns and
 # trailing blank lines, cuts the notes at 3,000 characters (code points, so no
@@ -79,17 +81,14 @@ trap 'rm -rf "$tmp"' EXIT
 repo=${GITHUB_REPOSITORY:-}
 if [ -z "$repo" ]; then fail "GITHUB_REPOSITORY names no repository"; fi
 
-if [ "${GITHUB_EVENT_NAME:-}" = "release" ]; then
-  release=$GITHUB_EVENT_PATH
-else
-  release="$tmp/release.json"
-  if [ -n "${RELEASE_TAG:-}" ]; then path="releases/tags/$RELEASE_TAG"; else path="releases/latest"; fi
-  if ! gh api "repos/$repo/$path" --jq '{release: .}' > "$release" 2> "$tmp/gh.err"; then
-    if [ -n "${RELEASE_TAG:-}" ] && grep -q 'HTTP 404' "$tmp/gh.err"; then
-      jq -n --arg tag "$RELEASE_TAG" '{release: {tag_name: $tag, body: ""}}' > "$release"
-    else
-      fail "The release could not be read with gh api"
-    fi
+if ! $dry && [ -z "${RELEASE_TAG:-}" ]; then fail "No release tag was given to announce"; fi
+release="$tmp/release.json"
+if [ -n "${RELEASE_TAG:-}" ]; then path="releases/tags/$RELEASE_TAG"; else path="releases/latest"; fi
+if ! gh api "repos/$repo/$path" --jq '{release: .}' > "$release" 2> "$tmp/gh.err"; then
+  if $dry && [ -n "${RELEASE_TAG:-}" ] && grep -q 'HTTP 404' "$tmp/gh.err"; then
+    jq -n --arg tag "$RELEASE_TAG" '{release: {tag_name: $tag, body: ""}}' > "$release"
+  else
+    fail "The release could not be read with gh api"
   fi
 fi
 

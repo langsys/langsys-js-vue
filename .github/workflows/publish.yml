@@ -1,46 +1,113 @@
-name: Publish to npm
+name: Release
+
+# Releases every push to main (spec REL-2) and announces the release in Langsys
+# Logs (spec REL-1), in one run: the tests (ci.yml), the version and summary
+# (release-plan.sh), the npm publish and then the tag and GitHub release
+# (release-publish.sh), then the announcement (announce-release.sh). The
+# version comes from the Langsys API's markers on the merge, such as
+# [bump:minor] or [version:X.Y.Z], and lives in its tag alone. On a pull
+# request it is a dry run: it prints the version and summary the merge would
+# release and checks that a merge carries the pull request's description.
+#
+# The file keeps the name publish.yml, which npm's trusted publisher for
+# langsys-js-vue names together with the npm-publish environment.
 
 on:
-  release:
-    types: [published]
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+# Release runs never overlap and are never cancelled, so each counts its
+# version from the tag the run before it pushed. A pull request's dry runs
+# queue in a group of their own.
+concurrency:
+  group: ${{ github.event_name == 'push' && 'release' || format('release-dry-run-{0}', github.ref) }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
 
 jobs:
-  publish:
+  dry-run:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Show what this merge would release
+        env:
+          DRY_RUN: 'true'
+        run: bash .github/scripts/release-plan.sh
+
+      - name: Check that a merge carries the pull request's description
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/check-merge-settings.sh
+
+  ci:
+    if: github.event_name == 'push'
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    if: github.event_name == 'push'
+    needs: ci
     runs-on: ubuntu-latest
     environment: npm-publish
     permissions:
-      contents: read
+      contents: write
       id-token: write
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
 
-      - uses: actions/setup-node@v5
+      - name: Work out the version and summary
+        id: plan
+        env:
+          RELEASE_SUMMARY_FILE: ${{ runner.temp }}/release-summary.md
+        run: bash .github/scripts/release-plan.sh
+
+      - name: Set up Node
+        if: steps.plan.outputs.release == 'true'
+        uses: actions/setup-node@v5
         with:
           node-version: 22
           registry-url: https://registry.npmjs.org
           cache: npm
 
       # OIDC trusted publishing (tokenless) requires npm >= 11.5.1; Node 22 ships npm 10.x.
-      - run: npm install -g npm@latest
+      - name: Install the latest npm
+        if: steps.plan.outputs.release == 'true'
+        run: npm install -g npm@latest
 
-      - run: npm ci
+      - name: Install dependencies
+        if: steps.plan.outputs.release == 'true'
+        run: npm ci
 
-      - run: npm run typecheck
-
-      - run: npm test -- --run
-
-      - run: npm run build
-
-      - run: npm publish --provenance
+      - name: Publish to npm, then tag and release on GitHub
+        if: steps.plan.outputs.release == 'true'
+        env:
+          PACKAGE: langsys-js-vue
+          VERSION: ${{ steps.plan.outputs.version }}
+          TAG: ${{ steps.plan.outputs.tag }}
+          RELEASE_SUMMARY_FILE: ${{ runner.temp }}/release-summary.md
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/release-publish.sh
 
       # Announces the release in the Langsys Logs channel in Mattermost (spec
-      # REL-1) once npm lists the version. It never fails the release.
+      # REL-1) once npm lists the version, unless the merge carries
+      # [skip notification] without [notify]. It never fails the release.
       - name: Announce the release in Langsys Logs
-        if: success()
+        if: success() && steps.plan.outputs.release == 'true' && steps.plan.outputs.notify == 'true'
         continue-on-error: true
         timeout-minutes: 10
         env:
           PACKAGE: langsys-js-vue
+          RELEASE_TAG: ${{ steps.plan.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
           MATTERMOST_BASE_URL: ${{ secrets.MATTERMOST_BASE_URL }}
           MATTERMOST_BOT_TOKEN: ${{ secrets.MATTERMOST_BOT_TOKEN }}
           MATTERMOST_BOT_CHANNEL_ID: ${{ secrets.MATTERMOST_BOT_CHANNEL_ID }}
