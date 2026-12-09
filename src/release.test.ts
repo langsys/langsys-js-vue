@@ -275,6 +275,14 @@ describe('the version', () => {
         lower.tag('v4.0.9');
         lower.commit('Fix another thing');
         expect(released(plan(lower))).toBe('4.1.1');
+
+        // Versions compare as numbers: 1.10.0 is above 1.9.0, which sorts after it as text.
+        const numeric = new Repo();
+        numeric.tag('v1.9.0');
+        numeric.commit('Add a feature');
+        numeric.tag('v1.10.0');
+        numeric.commit('Fix it');
+        expect(released(plan(numeric))).toBe('1.10.1');
     });
 
     it('[bump:minor] on a line of its own in HEAD is a minor bump; the same words in a sentence are a patch', () => {
@@ -287,6 +295,13 @@ describe('the version', () => {
         sentence.tag('v1.2.3');
         sentence.commit('Add plural forms\n\nThis would be a [bump:minor] if it stood on its own line.\n');
         expect(released(plan(sentence))).toBe('1.2.4');
+
+        // On an earlier commit, a sentence is not a marker either.
+        const earlier = new Repo();
+        earlier.tag('v1.2.3');
+        earlier.commit('Add plural forms\n\nThis would be a [bump:minor] if it stood on its own line.\n');
+        earlier.commit('Fix a typo');
+        expect(released(plan(earlier))).toBe('1.2.4');
 
         // Control: a parser that reads a marker anywhere in a message reads the sentence as a minor bump.
         const anywhere = mutatedPlan(
@@ -333,6 +348,12 @@ describe('the version', () => {
         repo.tag('v0.9.0');
         repo.commit('Ship 1.0\n\n[version:1.0.0] [bump:major]');
         expect(released(plan(repo))).toBe('1.0.0');
+
+        // Where the two would differ: [bump:major] alone gives 2.0.0.
+        const differ = new Repo();
+        differ.tag('v1.4.0');
+        differ.commit('Ship 1.5\n\n[bump:major] [version:1.5.0]');
+        expect(released(plan(differ))).toBe('1.5.0');
 
         const notDigits = new Repo();
         notDigits.tag('v0.9.0');
@@ -400,6 +421,17 @@ describe('the version', () => {
         }
         expect(released(plan(build('\n[version:2.0.0]\n')))).toBe('2.0.0');
         expect(released(plan(build('\n[bump:none]\n')))).toBe('none');
+
+        // The merge itself names it: a version marker on an earlier commit does not.
+        const earlier = new Repo({ withScript: false });
+        earlier.tag('v1.0.0');
+        earlier.commit('Change the public API\n\n[version:2.0.0]');
+        earlier.git('checkout', '-q', '-b', 'release-on-merge');
+        earlier.addScript();
+        earlier.commit('Release on every merge to main');
+        earlier.git('checkout', '-q', 'main');
+        earlier.merge('release-on-merge', 'Release on every merge to main (#4)');
+        expect(released(plan(earlier))).toBe('failed');
 
         // The next merge, onto a main that has the workflow, counts as usual.
         const next = build('\n[bump:none]\n');
@@ -688,6 +720,17 @@ describe('a release run', () => {
         expect(run.state.posts).toHaveLength(1);
     });
 
+    it('a tagged HEAD npm does not list yet is published, then released', () => {
+        const repo = new Repo();
+        repo.tag('v1.0.0');
+        repo.commit('Fix A');
+        repo.tag('v1.0.1');
+        const run = releaseRun(repo, world(['1.0.0']));
+        expect(run.publish!.status).toBe(0);
+        expect(run.state.order).toEqual(['npm publish 1.0.1', `gh release create v1.0.1 ${repo.head()}`]);
+        expect(run.state.posts).toHaveLength(1);
+    });
+
     it('a HEAD with no tag whose version npm already lists fails at the publish and pushes no tag', () => {
         const repo = new Repo();
         repo.tag('v1.0.0');
@@ -891,6 +934,8 @@ describe('the workflows', () => {
         expect(s[1]).toMatch(/\n {8}run: bash \.github\/scripts\/release-plan\.sh$/);
         expect(stepEnv(s[1]!)).toEqual({ DRY_RUN: "'true'" });
         expect(s[2]).toMatch(/\n {8}run: bash \.github\/scripts\/check-merge-settings\.sh$/);
+        // It reports even when the plan failed.
+        expect(s[2]).toContain('\n        if: ${{ !cancelled() }}\n');
         expect(stepEnv(s[2]!)).toEqual({ GH_TOKEN: '${{ github.token }}' });
     });
 

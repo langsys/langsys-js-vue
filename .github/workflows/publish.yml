@@ -42,7 +42,9 @@ jobs:
           DRY_RUN: 'true'
         run: bash .github/scripts/release-plan.sh
 
+      # Runs even when the plan fails, so a pull request shows both problems at once.
       - name: Check that a merge carries the pull request's description
+        if: ${{ !cancelled() }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash .github/scripts/check-merge-settings.sh
