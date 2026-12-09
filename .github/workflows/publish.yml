@@ -32,3 +32,16 @@ jobs:
       - run: npm run build
 
       - run: npm publish --provenance
+
+      # Announces the release in the Langsys Logs channel in Mattermost (spec
+      # REL-1) once npm lists the version. It never fails the release.
+      - name: Announce the release in Langsys Logs
+        if: success()
+        continue-on-error: true
+        timeout-minutes: 10
+        env:
+          PACKAGE: langsys-js-vue
+          MATTERMOST_BASE_URL: ${{ secrets.MATTERMOST_BASE_URL }}
+          MATTERMOST_BOT_TOKEN: ${{ secrets.MATTERMOST_BOT_TOKEN }}
+          MATTERMOST_BOT_CHANNEL_ID: ${{ secrets.MATTERMOST_BOT_CHANNEL_ID }}
+        run: bash .github/scripts/announce-release.sh
