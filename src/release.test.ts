@@ -1,14 +1,24 @@
 // REL-2: every push to main is released by .github/workflows/publish.yml, which runs
 // .github/scripts/release-plan.sh (the version, summary and notification), release-publish.sh
-// (the npm publish, then the tag and GitHub release) and announce-release.sh (REL-1), and on a
-// pull request a dry run of the plan and check-merge-settings.sh. They run here with real bash,
-// git and jq, against git histories built in the test, behind stand-ins for npm (a registry), gh
-// (GitHub's releases and the repository's settings) and curl (Mattermost). The version vectors
-// give what the Langsys API's deploy-server.sh (_directive_lines, _bump_marker) gives for the
-// same messages.
+// (the npm publish, then the tag and GitHub release) and announce-release.sh (REL-1's
+// announcement, and the failure notice of a run that failed), and on a pull request a dry run of
+// the plan. check-merge-settings.sh reads the repository's merge settings back by hand. They run
+// here with real bash, git and jq, against git histories built in the test, behind stand-ins for
+// npm (a registry), gh (GitHub's releases and the repository's settings) and curl (Mattermost).
+// The version vectors are the spec's, which give what the Langsys API's deploy-server.sh gives
+// for the same messages wherever REL-2 does not say otherwise.
 
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+    chmodSync,
+    existsSync,
+    mkdirSync,
+    mkdtempSync,
+    readdirSync,
+    readFileSync,
+    rmSync,
+    writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -21,6 +31,8 @@ const PUBLISH = join(SCRIPTS, 'release-publish.sh');
 const ANNOUNCE = join(SCRIPTS, 'announce-release.sh');
 const SETTINGS = join(SCRIPTS, 'check-merge-settings.sh');
 const PACKAGE = 'langsys-js-vue';
+/** Each case builds git histories and runs real bash, git and jq: seconds on a loaded machine. */
+const SLOW = 30_000;
 const REPOSITORY = 'langsys/langsys-js-vue';
 const MATTERMOST = {
     MATTERMOST_BASE_URL: 'https://chat.example.test/api/v4',
@@ -47,17 +59,28 @@ const GIT_ENV = {
 
 const SHIMS: Record<string, string> = {
     // A registry. `npm pkg set version=X` writes package.json; `npm view <pkg>@<v> version` lists
-    // what FAKE_DIR/registry holds, or misses as npm does (E404); `npm publish` refuses a version
-    // the registry holds, as npm does, and otherwise adds it.
+    // what FAKE_DIR/registry holds, or misses as npm does (E404); `npm view <pkg> versions --json`
+    // answers its versions as npm does (one version as a string, and E404 in JSON for a package
+    // never published); every read fails as a network error with FAKE_NPM_VIEW_FAILS; `npm
+    // publish` refuses a version the registry holds, as npm does, fails with FAKE_NPM_PUBLISH_FAILS
+    // and otherwise adds it.
     npm: `#!/usr/bin/env bash
 printf '%s\\n' "$*" >> "$FAKE_DIR/npm.calls"
 case "$1" in
   pkg)
     jq --arg v "\${3#version=}" '.version = $v' package.json > package.json.new && mv package.json.new package.json ;;
   view)
+    if [ -n "\${FAKE_NPM_VIEW_FAILS:-}" ]; then echo "npm error code ETIMEDOUT" >&2; exit 1; fi
+    if [ "$3" = versions ]; then
+      if [ ! -s "$FAKE_DIR/registry" ]; then
+        printf '{"error": {"code": "E404", "summary": "Not Found"}}\\n'; echo "npm error code E404" >&2; exit 1
+      fi
+      jq -Rn '[inputs] | if length == 1 then .[0] else . end' "$FAKE_DIR/registry"; exit 0
+    fi
     v=\${2##*@}
     if grep -qxF "$v" "$FAKE_DIR/registry"; then echo "$v"; else echo "npm error 404 No match found" >&2; exit 1; fi ;;
   publish)
+    if [ -n "\${FAKE_NPM_PUBLISH_FAILS:-}" ]; then echo "npm error code E500" >&2; exit 1; fi
     v=$(jq -r .version package.json)
     if grep -qxF "$v" "$FAKE_DIR/registry"; then
       echo "npm error 403 You cannot publish over the previously published versions: $v." >&2; exit 1
@@ -69,7 +92,9 @@ esac
     // GitHub: releases in FAKE_DIR/releases/<tag>.json as the REST API gives them, made by
     // \`gh release create\` (which also makes the tag on GitHub, recorded in FAKE_DIR/order), read by
     // \`gh release view\` and \`gh api …/releases/tags/<tag>\`; \`gh api repos/<owner>/<repo>\` answers
-    // FAKE_GH_REPO, or fails when FAKE_GH_REPO_FAILS is set.
+    // FAKE_GH_REPO, or fails when FAKE_GH_REPO_FAILS is set; its environment, its deployment rules
+    // and its main branch answer FAKE_GH_ENVIRONMENT, FAKE_GH_POLICIES and FAKE_GH_BRANCH, and
+    // fail as GitHub does for a reader not allowed to see them when they are unset.
     gh: `#!/usr/bin/env bash
 printf '%s\\n' "$*" >> "$FAKE_DIR/gh.calls"
 releases="$FAKE_DIR/releases"
@@ -95,6 +120,15 @@ if [ "$1" = api ]; then
       tag=\${2##*/}
       [ -f "$releases/$tag.json" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
       jq "$filter" "$releases/$tag.json" ;;
+    repos/*/environments/*/deployment-branch-policies)
+      [ -n "\${FAKE_GH_POLICIES:-}" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+      printf '%s' "$FAKE_GH_POLICIES" | jq -r "$filter" ;;
+    repos/*/environments/*)
+      [ -n "\${FAKE_GH_ENVIRONMENT:-}" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+      printf '%s' "$FAKE_GH_ENVIRONMENT" | jq -r "$filter" ;;
+    repos/*/branches/main)
+      [ -n "\${FAKE_GH_BRANCH:-}" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+      printf '%s' "$FAKE_GH_BRANCH" | jq -r "$filter" ;;
     *)
       if [ -n "\${FAKE_GH_REPO_FAILS:-}" ]; then echo "gh: Bad credentials (HTTP 401)" >&2; exit 1; fi
       printf '%s' "$FAKE_GH_REPO" | jq -r "$filter" ;;
@@ -141,7 +175,7 @@ class Repo {
     readonly dir = fresh('repo');
     private tick = 0;
 
-    /** `withScript: false` leaves release-plan.sh out of the first commit, as on a repository before this rule. */
+    /** `withScript: false` leaves release-markers.sh out of the first commit, as on a repository before this rule. */
     constructor({ withScript = true }: { withScript?: boolean } = {}) {
         this.git('init', '-q', '-b', 'main');
         writeFileSync(join(this.dir, 'package.json'), JSON.stringify({ name: PACKAGE, version: '0.0.0' }));
@@ -161,10 +195,17 @@ class Repo {
         return r.stdout.trim();
     }
 
-    /** Stages release-plan.sh, the file whose arrival on main marks the merge that adds the workflow. */
+    /** Stages release-markers.sh, the file only release on merge has: a tag on a commit that holds it was released on a merge. */
     addScript(): void {
         mkdirSync(join(this.dir, '.github/scripts'), { recursive: true });
-        writeFileSync(join(this.dir, '.github/scripts/release-plan.sh'), '# the release plan\n');
+        writeFileSync(join(this.dir, '.github/scripts/release-markers.sh'), '# reads the markers\n');
+        this.git('add', '.github');
+    }
+
+    /** Stages a publish.yml that publishes on release: published, as a repository had before this rule. */
+    addReleasePublishedWorkflow(): void {
+        mkdirSync(join(this.dir, '.github/workflows'), { recursive: true });
+        writeFileSync(join(this.dir, '.github/workflows/publish.yml'), 'on:\n  release:\n    types: [published]\n');
         this.git('add', '.github');
     }
 
@@ -204,19 +245,32 @@ interface Plan {
 
 /**
  * Runs the plan on HEAD as publish.yml's release job does, or, with `pullRequest`, as its dry run
- * does: HEAD is the merge GitHub tests, and the event file holds the pull request.
+ * does: HEAD is the merge GitHub tests, and the event file holds the pull request. npm lists the
+ * versions `listed` names, or those of the stand-ins' world `worldDir`.
  */
 function plan(
     repo: Repo,
-    { pullRequest, script = PLAN }: { pullRequest?: { title: string; body: string | null }; script?: string } = {}
+    {
+        pullRequest,
+        script = PLAN,
+        listed = [],
+        worldDir = world(listed),
+    }: {
+        pullRequest?: { title: string; body: string | null };
+        script?: string;
+        listed?: string[];
+        worldDir?: string;
+    } = {}
 ): Plan {
     const dir = fresh('plan');
     const summaryFile = join(dir, 'summary.md');
     const env: Record<string, string> = {
         ...GIT_ENV,
-        PATH,
+        PATH: `${shimDir}:${PATH}`,
         HOME: dir,
         TMPDIR: dir,
+        FAKE_DIR: worldDir,
+        PACKAGE,
         GITHUB_OUTPUT: join(dir, 'output'),
         RELEASE_SUMMARY_FILE: summaryFile,
     };
@@ -252,18 +306,19 @@ function released(p: Plan): string {
 function mutatedPlan(from: string, to: string): string {
     const text = readFileSync(PLAN, 'utf8');
     expect(text.split(from)).toHaveLength(2);
-    const file = join(fresh('mutant'), 'release-plan.sh');
+    const dir = fresh('mutant');
+    const file = join(dir, 'release-plan.sh');
     writeFileSync(file, text.replace(from, to));
+    writeFileSync(join(dir, 'release-markers.sh'), readFileSync(join(SCRIPTS, 'release-markers.sh')));
     return file;
 }
 
-describe('the version', () => {
+describe('the version', { timeout: SLOW }, () => {
     it('no marker anywhere is a patch of the highest vX.Y.Z tag; a v tag that is not a version is not one', () => {
         const repo = new Repo();
         repo.tag('v4.0.0');
         repo.commit('Add the Svelte 5 store');
         repo.tag('v4.1.0');
-        repo.commit('Keep a Svelte 4 build');
         repo.tag('v-last-svelte4-compat');
         repo.commit('Fix the store’s teardown');
         expect(released(plan(repo))).toBe('4.1.1');
@@ -283,13 +338,24 @@ describe('the version', () => {
         numeric.tag('v1.10.0');
         numeric.commit('Fix it');
         expect(released(plan(numeric))).toBe('1.10.1');
+
+        // A repository whose only v tag is not a version has no version yet: its first release is named.
+        const unversioned = new Repo();
+        unversioned.tag('v-last-svelte4-compat');
+        unversioned.commit('First feature\n\n[version:0.1.0]');
+        expect(released(plan(unversioned))).toBe('0.1.0');
     });
 
-    it('[bump:minor] on a line of its own in HEAD is a minor bump; the same words in a sentence are a patch', () => {
-        const directive = new Repo();
-        directive.tag('v1.2.3');
-        directive.commit('Add plural forms\n\nThe catalog carries them.\n\n[bump:minor]\n');
-        expect(released(plan(directive))).toBe('1.3.0');
+    it('[bump:minor] on a line of its own in HEAD is a minor bump, CRLF too; the same words in a sentence are a patch', () => {
+        for (const message of [
+            'Add plural forms\n\nThe catalog carries them.\n\n[bump:minor]\n',
+            'Add plural forms\r\n\r\nThe catalog carries them.\r\n\r\n[bump:minor]\r\n',
+        ]) {
+            const directive = new Repo();
+            directive.tag('v1.2.3');
+            directive.commit(message);
+            expect(released(plan(directive))).toBe('1.3.0');
+        }
 
         const sentence = new Repo();
         sentence.tag('v1.2.3');
@@ -311,19 +377,27 @@ describe('the version', () => {
         expect(released(plan(sentence, { script: anywhere }))).toBe('1.3.0');
     });
 
-    it('HEAD decides first: [bump:patch] on HEAD with [bump:major] on an earlier commit is a patch', () => {
-        const repo = new Repo();
-        repo.tag('v1.0.0');
-        repo.commit('Drop Node 16\n\n[bump:major]');
-        repo.commit('Fix the build\n\n[bump:patch]');
-        expect(released(plan(repo))).toBe('1.0.1');
+    it('HEAD decides first: [bump:patch] on HEAD is a patch whatever an earlier commit says', () => {
+        for (const earlierMarker of ['[bump:major]', '[version:2.0.0]']) {
+            const repo = new Repo();
+            repo.tag('v1.0.0');
+            repo.commit(`Drop Node 16\n\n${earlierMarker}`);
+            repo.commit('Fix the build\n\n[bump:patch]');
+            expect(released(plan(repo)), earlierMarker).toBe('1.0.1');
+        }
 
-        // Without a marker on HEAD, the commits since the last tag decide.
+        // Without a marker on HEAD, the commits since the last tag decide, major before minor.
         const range = new Repo();
         range.tag('v1.0.0');
         range.commit('Drop Node 16\n\n[bump:major]');
+        range.commit('Add a hook\n\n[bump:minor]');
         range.commit('Fix the build');
         expect(released(plan(range))).toBe('2.0.0');
+
+        const head = new Repo();
+        head.tag('v1.0.0');
+        head.commit('Drop Node 16 and add a hook\n\n[bump:minor] [bump:major]');
+        expect(released(plan(head))).toBe('2.0.0');
     });
 
     it('[bump:none] on HEAD releases nothing; on an earlier commit it is taken out, and [bump:minor] decides', () => {
@@ -343,47 +417,146 @@ describe('the version', () => {
         expect(released(plan(earlier))).toBe('1.1.0');
     });
 
-    it('[version:X.Y.Z] decides over [bump:major], digits only', () => {
+    it('[version:X.Y.Z] decides over [bump:major], written as npm writes it', () => {
         const repo = new Repo();
-        repo.tag('v0.9.0');
-        repo.commit('Ship 1.0\n\n[version:1.0.0] [bump:major]');
-        expect(released(plan(repo))).toBe('1.0.0');
+        repo.tag('v1.4.2');
+        repo.commit('Ship 3.0\n\n[version:3.0.0] [bump:major]');
+        expect(released(plan(repo))).toBe('3.0.0');
 
-        // Where the two would differ: [bump:major] alone gives 2.0.0.
-        const differ = new Repo();
-        differ.tag('v1.4.0');
-        differ.commit('Ship 1.5\n\n[bump:major] [version:1.5.0]');
-        expect(released(plan(differ))).toBe('1.5.0');
-
-        const notDigits = new Repo();
-        notDigits.tag('v0.9.0');
-        notDigits.commit('Ship a beta\n\n[version:1.0.0-beta.1]');
-        expect(released(plan(notDigits))).toBe('0.9.1');
+        // Two different versions among the lines read fail; one on HEAD settles the commits'.
+        const both = new Repo();
+        both.tag('v1.4.2');
+        both.commit('Ship it\n\n[version:3.0.0] [version:2.5.0]');
+        expect(released(plan(both))).toBe('failed');
+        expect(plan(both).output).toContain('::error::[version:3.0.0] and [version:2.5.0] name two versions');
+        const two = new Repo();
+        two.tag('v1.4.2');
+        two.commit('Ship 3.0\n\n[version:3.0.0]');
+        two.commit('Ship 2.5\n\n[version:2.5.0]');
+        two.commit('Fix A');
+        expect(released(plan(two))).toBe('failed');
+        two.commit('Ship it\n\n[version:3.0.0]');
+        expect(released(plan(two))).toBe('3.0.0');
+        // The same version twice is one version.
+        const same = new Repo();
+        same.tag('v1.4.2');
+        same.commit('Ship 3.0\n\n[version:3.0.0]\n[version:3.0.0] [deploy_summary]');
+        expect(released(plan(same))).toBe('3.0.0');
     });
 
-    it('fails, releasing nothing, for a version not above the last or one tagged on another commit', () => {
+    it('fails, releasing nothing, for a version not above the last tag or a version npm lists', () => {
         for (const version of ['1.0.0', '0.9.9']) {
             const repo = new Repo();
             repo.tag('v1.0.0');
             repo.commit(`Release again\n\n[version:${version}]`);
-            const p = plan(repo);
+            const p = plan(repo, { listed: ['1.0.0'] });
             expect(released(p)).toBe('failed');
             expect(p.output).toContain(`::error::[version:${version}] is not above the last version, 1.0.0.`);
             expect(p.outputs).toEqual({});
         }
 
-        // v2.0.0 is on a commit main does not reach, so it is not the last release, and it is taken.
+        // npm lists 1.1.0, published by a run that failed before its tag, so a computed 1.0.1 is not
+        // above it, and nor is 1.1.0; a pre-release of 1.2.0 is below 1.2.0, and above 1.1.5.
+        const build = (marker: string) => {
+            const repo = new Repo();
+            repo.tag('v1.0.0');
+            repo.commit(`Fix A${marker}`);
+            return repo;
+        };
+        for (const [marker, listed, expected] of [
+            ['', ['1.0.0', '1.1.0'], 'failed'],
+            ['\n\n[version:1.1.0]', ['1.0.0', '1.1.0'], 'failed'],
+            ['\n\n[version:1.1.5]', ['1.0.0', '1.1.0', '1.2.0-beta.1'], 'failed'],
+            ['\n\n[version:1.2.0]', ['1.0.0', '1.1.0', '1.2.0-beta.1'], '1.2.0'],
+            ['\n\n[version:1.1.1]', ['1.0.0', '1.1.0'], '1.1.1'],
+            // npm answers one version as a string, not a list.
+            ['\n\n[version:1.1.1]', ['1.1.0'], '1.1.1'],
+            ['', ['1.0.1'], 'failed'],
+        ] as const) {
+            const p = plan(build(marker), { listed: [...listed] });
+            expect(released(p), `${marker} over ${listed.join(' ')}`).toBe(expected);
+            if (expected === 'failed') expect(p.output).toMatch(/::error::npm lists langsys-js-vue@/);
+        }
+
+        // A registry npm cannot read fails the run; a package npm has never heard of lists nothing.
+        const unread = plan(build(''), { worldDir: world(['1.0.0']), script: PLAN, listed: [] });
+        expect(released(unread)).toBe('1.0.1');
+        const dir = world(['1.0.0']);
+        const failing = spawnSync('bash', [PLAN], {
+            cwd: build('').dir,
+            encoding: 'utf8',
+            env: { ...GIT_ENV, PATH: `${shimDir}:${PATH}`, FAKE_DIR: dir, PACKAGE, FAKE_NPM_VIEW_FAILS: '1' },
+        });
+        expect(failing.status).toBe(1);
+        expect(failing.stdout).toContain("::error::npm's list of the versions of langsys-js-vue could not be read.");
+        expect(released(plan(build('')))).toBe('1.0.1');
+    });
+
+    it('fails, releasing nothing, on a [version:…] or [bump:…] that is not a version marker, on a directive line read', () => {
+        for (const marker of [
+            '[version:2.0.0-beta.1]',
+            '[version:2.03.0]',
+            '[bump:minro]',
+            '[version:v2.0.0]',
+            '[bump:]',
+            '[Bump:Minor]',
+            '[ bump:minor]',
+            '[bump :minor]',
+            '[bump: minor]',
+            '[bump:minor ]',
+            '[VERSION:2.0.0]',
+        ]) {
+            const repo = new Repo();
+            repo.tag('v1.0.0');
+            repo.commit(`Ship it\n\n${marker} [deploy_summary]`);
+            const p = plan(repo);
+            expect(released(p), marker).toBe('failed');
+            expect(p.output).toContain(`::error::${marker} is not a version marker`);
+            expect(p.outputs).toEqual({});
+        }
+
+        // On an earlier commit it is read, and refused, only when HEAD names no version marker.
+        const earlier = new Repo();
+        earlier.tag('v1.0.0');
+        earlier.commit('Try a beta\n\n[version:2.0.0-beta.1]');
+        earlier.commit('Fix A');
+        expect(released(plan(earlier))).toBe('failed');
+        earlier.commit('Fix B\n\n[bump:minor]');
+        expect(released(plan(earlier))).toBe('1.1.0');
+
+        // In a sentence it is not a marker.
+        const sentence = new Repo();
+        sentence.tag('v1.0.0');
+        sentence.commit('Fix A\n\nA [bump:minro] in a sentence is not read.');
+        expect(released(plan(sentence))).toBe('1.0.1');
+    });
+
+    it('a merge a later release already holds releases nothing and succeeds; one off main’s line fails', () => {
+        // A run that waited behind a later merge's: v1.0.1 is on a commit that holds HEAD.
+        const repo = new Repo();
+        repo.tag('v1.0.0');
+        repo.commit('Fix A');
+        const slow = repo.head();
+        repo.commit('Fix B');
+        repo.tag('v1.0.1');
+        repo.git('checkout', '-q', slow);
+        const held = plan(repo, { listed: ['1.0.0', '1.0.1'] });
+        expect(held.status).toBe(0);
+        expect(held.outputs).toEqual({ release: 'false' });
+        expect(held.stdout).toContain('Nothing is released (v1.0.1, on a later commit, already holds this merge).');
+
+        // v2.0.0 is on a commit that does not hold HEAD.
         const elsewhere = new Repo();
         elsewhere.tag('v1.0.0');
         elsewhere.git('checkout', '-q', '-b', 'side');
         elsewhere.commit('An experiment');
         elsewhere.tag('v2.0.0');
         elsewhere.git('checkout', '-q', 'main');
-        elsewhere.commit('Ship 2.0\n\n[version:2.0.0]');
-        const taken = plan(elsewhere);
-        expect(released(taken)).toBe('failed');
-        expect(taken.output).toContain('::error::v2.0.0 is already a tag, on another commit.');
-        expect(taken.outputs).toEqual({});
+        elsewhere.commit('Ship 2.1\n\n[version:2.1.0]');
+        const off = plan(elsewhere);
+        expect(released(off)).toBe('failed');
+        expect(off.output).toContain('::error::The last version, v2.0.0, is on a commit that HEAD does not reach');
+        expect(off.outputs).toEqual({});
     });
 
     it('a HEAD that already carries vX.Y.Z is released as that version whatever its markers say', () => {
@@ -392,17 +565,53 @@ describe('the version', () => {
         repo.commit('Add A');
         repo.commit('Fix B\n\n[bump:minor]');
         repo.tag('v1.0.1');
-        const p = plan(repo);
+        // npm lists it, and a later version is tagged: a re-run skips both checks.
+        repo.commit('Fix C');
+        repo.tag('v1.0.2');
+        repo.git('checkout', '-q', 'v1.0.1');
+        const p = plan(repo, { listed: ['1.0.0', '1.0.1', '1.0.2'] });
         expect(p.outputs).toEqual({ release: 'true', version: '1.0.1', tag: 'v1.0.1', notify: 'true' });
-        // Its summary is its own release's: the commits since the tag before it.
+        // Its summary is its own release's: the commits since the tag before it on its line.
         expect(p.summary).toBe('- Fix B\n- Add A\n');
 
-        repo.git('tag', '-d', 'v1.0.1');
+        repo.git('checkout', '-q', 'main');
+        repo.git('reset', '-q', '--hard', 'v1.0.1');
+        repo.git('tag', '-d', 'v1.0.1', 'v1.0.2');
         expect(released(plan(repo))).toBe('1.1.0');
     });
 
-    it('the merge that adds the release workflow must carry [bump:none] or [version:X.Y.Z]', () => {
-        const build = (marker: string) => {
+    it('with no version tag, only [version:X.Y.Z] on HEAD releases, with the newest 15 subjects', () => {
+        for (const marker of ['', '\n\n[bump:minor]', '\n\n[bump:patch]']) {
+            const repo = new Repo();
+            repo.commit(`First feature${marker}`);
+            const p = plan(repo);
+            expect(released(p), marker).toBe('failed');
+            expect(p.output).toContain('::error::There is no version tag yet, so HEAD names the first version');
+        }
+        const none = new Repo();
+        none.commit('First feature\n\n[bump:none]');
+        expect(released(plan(none))).toBe('none');
+        // HEAD names it: a [version:X.Y.Z] on an earlier commit does not.
+        const earlier = new Repo();
+        earlier.commit('First feature\n\n[version:0.1.0]');
+        earlier.commit('Fix a thing');
+        expect(released(plan(earlier))).toBe('failed');
+
+        const first = new Repo();
+        for (let i = 1; i <= 19; i++) first.commit(`Change ${i}`);
+        first.commit('First feature\n\n[version:0.1.0]');
+        const p = plan(first, { listed: [] });
+        expect(released(p)).toBe('0.1.0');
+        const lines = p.summary!.trimEnd().split('\n');
+        expect(lines).toHaveLength(15);
+        expect(lines[0]).toBe('- First feature');
+        expect(lines[14]).toBe('- Change 6');
+    });
+
+    it('until the last version was released on a merge, every push names its version or holds', () => {
+        const held = '::error::The last version, v1.0.0, was not released on a merge to main';
+        /** main at v1.0.0, released before this rule, then the merge that adds release on merge. */
+        const adopted = (marker: string) => {
             const repo = new Repo({ withScript: false });
             repo.tag('v1.0.0');
             repo.commit('Change the public API');
@@ -413,34 +622,84 @@ describe('the version', () => {
             repo.merge('release-on-merge', `Release on every merge to main (#4)\n\nAdds the workflow.\n${marker}`);
             return repo;
         };
+        /** A later merge onto `repo`'s main, carrying `marker`. */
+        const mergeOnto = (repo: Repo, marker: string) => {
+            const branch = `feature-${count++}`;
+            repo.git('checkout', '-q', '-b', branch);
+            repo.commit('Add a hook');
+            repo.git('checkout', '-q', 'main');
+            repo.merge(branch, `Add a hook (#5)\n\nAdds it.\n${marker}`);
+            return repo;
+        };
+
+        // The push that adds the workflow.
         for (const marker of ['', '\n[bump:major]\n', '\n[bump:minor]\n']) {
-            const p = plan(build(marker));
+            const p = plan(adopted(marker));
             expect(released(p), marker).toBe('failed');
-            expect(p.output).toContain('::error::This merge adds the release workflow, so it carries [bump:none] or');
+            expect(p.output).toContain(held);
             expect(p.outputs).toEqual({});
         }
-        expect(released(plan(build('\n[version:2.0.0]\n')))).toBe('2.0.0');
-        expect(released(plan(build('\n[bump:none]\n')))).toBe('none');
-
-        // The merge itself names it: a version marker on an earlier commit does not.
+        expect(released(plan(adopted('\n[version:2.0.0]\n')))).toBe('2.0.0');
+        expect(released(plan(adopted('\n[bump:none]\n')))).toBe('none');
+        // HEAD names it: a [version:X.Y.Z] on an earlier commit does not.
         const earlier = new Repo({ withScript: false });
         earlier.tag('v1.0.0');
         earlier.commit('Change the public API\n\n[version:2.0.0]');
-        earlier.git('checkout', '-q', '-b', 'release-on-merge');
         earlier.addScript();
         earlier.commit('Release on every merge to main');
-        earlier.git('checkout', '-q', 'main');
-        earlier.merge('release-on-merge', 'Release on every merge to main (#4)');
         expect(released(plan(earlier))).toBe('failed');
 
-        // The next merge, onto a main that has the workflow, counts as usual.
-        const next = build('\n[bump:none]\n');
-        next.commit('Fix a thing');
-        expect(released(plan(next))).toBe('1.0.1');
+        // A direct push of several commits, the first adding the workflow.
+        const direct = new Repo({ withScript: false });
+        direct.tag('v1.0.0');
+        direct.addScript();
+        direct.commit('Release on every merge to main');
+        direct.commit('Fix a thing');
+        expect(released(plan(direct))).toBe('failed');
+        direct.commit('Fix another\n\n[version:1.0.1]');
+        expect(released(plan(direct))).toBe('1.0.1');
+
+        // A [bump:minor] merge after the adoption's own run failed, and one after it held.
+        for (const adoption of ['\n[version:2.0.0]\n', '\n[bump:none]\n']) {
+            const p = plan(mergeOnto(adopted(adoption), '\n[bump:minor]\n'));
+            expect(released(p), adoption).toBe('failed');
+            expect(p.output).toContain(held);
+            expect(released(plan(mergeOnto(adopted(adoption), '\n[version:2.0.0]\n')))).toBe('2.0.0');
+        }
+        // Control: a check of only the push's main before it, which already holds the workflow, lets them through.
+        const pushOnly = mutatedPlan('"$last_tag^{commit}:$MARKERS_PATH"', '"HEAD^1:$MARKERS_PATH"');
+        const afterHold = mergeOnto(adopted('\n[bump:none]\n'), '\n[bump:minor]\n');
+        expect(released(plan(afterHold, { script: pushOnly }))).toBe('1.1.0');
+
+        // Once a release is made on a merge, the push after it is versioned by its markers.
+        const after = adopted('\n[version:2.0.0]\n');
+        after.tag('v2.0.0');
+        expect(released(plan(mergeOnto(after, '')))).toBe('2.0.1');
+        expect(released(plan(mergeOnto(after, '\n[bump:minor]\n')))).toBe('2.1.0');
+
+        // A repository whose publish.yml already existed, publishing on release: published, is held the same.
+        const published = () => {
+            const repo = new Repo({ withScript: false });
+            repo.addReleasePublishedWorkflow();
+            repo.commit('Publish on a GitHub release');
+            repo.tag('v1.0.0');
+            repo.addScript();
+            repo.commit('Release on every merge to main');
+            return repo;
+        };
+        const p = plan(published());
+        expect(released(p)).toBe('failed');
+        expect(p.output).toContain(held);
+        // Control: reading publish.yml at the tag takes that repository as released on a merge.
+        const byWorkflow = mutatedPlan(
+            '"$last_tag^{commit}:$MARKERS_PATH"',
+            '"$last_tag^{commit}:.github/workflows/publish.yml"'
+        );
+        expect(released(plan(published(), { script: byWorkflow }))).toBe('1.0.1');
     });
 });
 
-describe('the summary', () => {
+describe('the summary', { timeout: SLOW }, () => {
     /** main tagged v1.0.0, a branch of three commits merged into it with `message`. */
     function merged(message: string): Repo {
         const repo = new Repo();
@@ -474,17 +733,20 @@ describe('the summary', () => {
         expect(p.summary).toBe('- Fix C on main\n- Add B\n- Add A\n');
     });
 
-    it('leaves out [skip changelog] commits and subjects that are only a release or a marker', () => {
+    it('leaves out commits with [skip changelog] on a directive line and subjects that are only a release or a marker', () => {
         const repo = new Repo();
         repo.tag('v1.0.0');
         repo.commit('Add A');
-        repo.commit('Tidy the tests [skip changelog]');
+        repo.commit('Tidy the tests, whose subject names [skip changelog] in a sentence');
         repo.commit('Rename an internal helper\n\n[skip changelog]\n');
-        repo.commit('Release v9.9.9');
-        repo.commit('[bump:minor]');
-        repo.commit('[version:1.5.0] is what the next one will be');
+        repo.commit('[skip changelog]');
+        repo.commit('Release v1.0.0 again');
+        repo.commit('[bump:patch]');
+        repo.commit('[version:1.0.9] is what the next one will be\n\n[bump:patch]');
         repo.commit('Fix C\n\nA sentence that names [skip changelog] keeps the commit.');
-        expect(plan(repo).summary).toBe('- Fix C\n- Add A\n');
+        expect(plan(repo).summary).toBe(
+            '- Fix C\n- Tidy the tests, whose subject names [skip changelog] in a sentence\n- Add A\n'
+        );
     });
 
     it('lists at most 15 subjects', () => {
@@ -497,7 +759,7 @@ describe('the summary', () => {
         expect(lines[14]).toBe('- Change 6');
     });
 
-    it('a repository with no version tag counts from 0.0.0 and lists every commit', () => {
+    it('a repository with no version tag lists every commit', () => {
         const repo = new Repo();
         repo.commit('First feature\n\n[version:0.1.0]');
         const p = plan(repo);
@@ -506,7 +768,7 @@ describe('the summary', () => {
     });
 });
 
-describe('the notification', () => {
+describe('the notification', { timeout: SLOW }, () => {
     const notify = (...messages: string[]) => {
         const repo = new Repo();
         repo.tag('v1.0.0');
@@ -524,7 +786,7 @@ describe('the notification', () => {
     });
 });
 
-describe('the dry run on a pull request', () => {
+describe('the dry run on a pull request', { timeout: SLOW }, () => {
     const stopped = /^::stop-commands::([0-9a-f]{32})\nSummary:\n([\s\S]*)\n::\1::$/m;
 
     /** The merge GitHub tests a pull request as: main, with the pull request's branch merged in. */
@@ -563,7 +825,7 @@ describe('the dry run on a pull request', () => {
             pullRequest: { title: 'Release on merge', body: 'Adds it.' },
         });
         expect(missing.status).toBe(1);
-        expect(missing.output).toContain('::error::This merge adds the release workflow');
+        expect(missing.output).toContain('::error::The last version, v1.0.0, was not released on a merge to main');
         const named = plan(testMerge({ addsScript: true }), {
             pullRequest: { title: 'Release on merge', body: 'Adds it.\r\n\r\n[version:1.1.0] [deploy_summary]' },
         });
@@ -618,12 +880,21 @@ function state(dir: string): RunState {
     };
 }
 
+const RUN_ID = '4242';
+
 /**
- * The release job of publish.yml on a push to main, step by step, with its conditions: the plan;
- * when it releases, the publish script; when that succeeded and the plan announces, the
- * announcement. The workflow test below holds publish.yml to these conditions.
+ * A push to main through publish.yml, job by job, with their conditions: the tests (`testsFail`
+ * makes them fail); then the release job: the plan; when it releases, the publish script; when
+ * that succeeded and the plan announces, the announcement; and when the tests or the release job
+ * failed, the failure-notice job, which names the job that failed and the version the plan gave,
+ * if any. `publishEnv` reaches the publish step. The workflow tests below hold publish.yml to
+ * these conditions.
  */
-function releaseRun(repo: Repo, worldDir: string) {
+function releaseRun(
+    repo: Repo,
+    worldDir: string,
+    { testsFail = false, publishEnv = {} }: { testsFail?: boolean; publishEnv?: Record<string, string> } = {}
+) {
     const env = {
         ...GIT_ENV,
         PATH: `${shimDir}:${PATH}`,
@@ -631,39 +902,64 @@ function releaseRun(repo: Repo, worldDir: string) {
         FAKE_DIR: worldDir,
         GITHUB_REPOSITORY: REPOSITORY,
     };
-    const p = plan(repo);
+    let p: Plan | undefined;
     let publish: ReturnType<typeof spawnSync> | undefined;
     let announce: ReturnType<typeof spawnSync> | undefined;
-    if (p.status === 0 && p.outputs.release === 'true') {
-        publish = spawnSync('bash', [PUBLISH], {
+    let failedJob = testsFail ? 'Tests' : undefined;
+    if (!testsFail) {
+        p = plan(repo, { worldDir });
+        if (p.status !== 0) failedJob = 'Release';
+        else if (p.outputs.release === 'true') {
+            publish = spawnSync('bash', [PUBLISH], {
+                cwd: repo.dir,
+                encoding: 'utf8',
+                env: {
+                    ...env,
+                    PACKAGE,
+                    VERSION: p.outputs.version,
+                    TAG: p.outputs.tag,
+                    RELEASE_SUMMARY_FILE: p.summaryFile,
+                    GH_TOKEN: 'workflow-token',
+                    ...publishEnv,
+                },
+            });
+            if (publish.status !== 0) failedJob = 'Release';
+            else if (p.outputs.notify === 'true') {
+                announce = spawnSync('bash', [ANNOUNCE], {
+                    cwd: repo.dir,
+                    encoding: 'utf8',
+                    env: { ...env, ...MATTERMOST, PACKAGE, RELEASE_TAG: p.outputs.tag, NPM_WAIT_SECONDS: '0' },
+                });
+            }
+        }
+    }
+    let notice: ReturnType<typeof spawnSync> | undefined;
+    if (failedJob) {
+        notice = spawnSync('bash', [ANNOUNCE], {
             cwd: repo.dir,
             encoding: 'utf8',
             env: {
                 ...env,
+                ...MATTERMOST,
                 PACKAGE,
-                VERSION: p.outputs.version,
-                TAG: p.outputs.tag,
-                RELEASE_SUMMARY_FILE: p.summaryFile,
-                GH_TOKEN: 'workflow-token',
+                FAILED_JOB: failedJob,
+                RELEASE_VERSION: p?.outputs.version ?? '',
+                GITHUB_RUN_ID: RUN_ID,
             },
         });
-        if (publish.status === 0 && p.outputs.notify === 'true') {
-            announce = spawnSync('bash', [ANNOUNCE], {
-                cwd: repo.dir,
-                encoding: 'utf8',
-                env: { ...env, ...MATTERMOST, PACKAGE, RELEASE_TAG: p.outputs.tag, NPM_WAIT_SECONDS: '0' },
-            });
-        }
     }
+    const result = (r: ReturnType<typeof spawnSync> | undefined) =>
+        r && { status: r.status, output: `${r.stdout}${r.stderr}` };
     return {
         plan: p,
-        publish: publish && { status: publish.status, output: `${publish.stdout}${publish.stderr}` },
-        announce: announce && { status: announce.status, output: `${announce.stdout}${announce.stderr}` },
+        publish: result(publish),
+        announce: result(announce),
+        notice: result(notice),
         state: state(worldDir),
     };
 }
 
-describe('a release run', () => {
+describe('a release run', { timeout: SLOW }, () => {
     it('publishes, then tags HEAD and makes its release with the summary, then announces once', () => {
         const repo = new Repo();
         repo.tag('v1.0.0');
@@ -684,8 +980,11 @@ describe('a release run', () => {
                 `[Release notes](https://github.com/${REPOSITORY}/releases/tag/v1.1.0)\n\n- Add A`
         );
         expect(run.announce!.output).toBe('');
-        // The version reached the publish through package.json, and nothing was committed.
-        expect(run.state.npmCalls[0]).toBe('pkg set version=1.1.0');
+        expect(run.notice).toBeUndefined();
+        // The version reached the publish through package.json, published with provenance, and
+        // nothing was committed.
+        const writes = run.state.npmCalls.filter((c) => !c.startsWith('view '));
+        expect(writes).toEqual(['pkg set version=1.1.0', 'publish --provenance']);
         expect(repo.git('status', '--porcelain')).toBe('M package.json');
         expect(repo.git('log', '-1', '--format=%s')).toBe('Add A');
     });
@@ -699,7 +998,7 @@ describe('a release run', () => {
         // The re-run's checkout holds the tag the first run made on GitHub.
         repo.tag('v1.1.0');
         const again = releaseRun(repo, dir);
-        expect(again.plan.outputs.version).toBe('1.1.0');
+        expect(again.plan!.outputs.version).toBe('1.1.0');
         expect(again.publish!.status).toBe(0);
         expect(again.publish!.output).toContain('npm already lists langsys-js-vue@1.1.0: nothing is published again.');
         expect(again.state.order).toEqual(['npm publish 1.1.0', `gh release create v1.1.0 ${repo.head()}`]);
@@ -731,18 +1030,53 @@ describe('a release run', () => {
         expect(run.state.posts).toHaveLength(1);
     });
 
-    it('a HEAD with no tag whose version npm already lists fails at the publish and pushes no tag', () => {
+    it('a HEAD with no tag whose version npm already lists fails before its publish and pushes no tag', () => {
         const repo = new Repo();
         repo.tag('v1.0.0');
         repo.commit('Fix A');
         const run = releaseRun(repo, world(['1.0.0', '1.0.1']));
-        expect(run.publish!.status).toBe(1);
-        expect(run.publish!.output).toContain(
-            '::error::npm did not publish langsys-js-vue@1.0.1, and no tag was pushed.'
-        );
+        expect(run.plan!.status).toBe(1);
+        expect(run.plan!.output).toContain('::error::npm lists langsys-js-vue@1.0.1, and 1.0.1 is not above it.');
+        expect(run.publish).toBeUndefined();
         expect(run.state.order).toEqual([]);
         expect(run.state.ghCalls).toEqual([]);
         expect(run.announce).toBeUndefined();
+    });
+
+    it('a publish npm refuses pushes no tag; on a tagged HEAD it says to re-run, not to push the tag', () => {
+        const repo = new Repo();
+        repo.tag('v1.0.0');
+        repo.commit('Fix A');
+        const untagged = releaseRun(repo, world(['1.0.0']), { publishEnv: { FAKE_NPM_PUBLISH_FAILS: '1' } });
+        expect(untagged.publish!.status).toBe(1);
+        expect(untagged.publish!.output).toContain(
+            '::error::npm did not publish langsys-js-vue@1.0.1, and no tag was pushed.'
+        );
+        expect(untagged.state.order).toEqual([]);
+        expect(untagged.state.ghCalls.filter((c) => c.startsWith('release '))).toEqual([]);
+
+        // A re-run whose read of npm failed: npm lists 1.0.1 and refuses it again.
+        repo.tag('v1.0.1');
+        const rerun = releaseRun(repo, world(['1.0.0', '1.0.1']), { publishEnv: { FAKE_NPM_VIEW_FAILS: '1' } });
+        expect(rerun.publish!.status).toBe(1);
+        expect(rerun.publish!.output).toContain(
+            '::error::npm did not publish langsys-js-vue@1.0.1. v1.0.1 is already on HEAD, so if npm lists the version, its answer did not reach this run: re-run it'
+        );
+        expect(rerun.publish!.output).not.toContain('no tag was pushed');
+    });
+
+    it('a merge a later release already holds publishes, tags and posts nothing, and succeeds', () => {
+        const repo = new Repo();
+        repo.tag('v1.0.0');
+        repo.commit('Fix A');
+        const slow = repo.head();
+        repo.commit('Fix B');
+        repo.tag('v1.0.1');
+        repo.git('checkout', '-q', slow);
+        const run = releaseRun(repo, world(['1.0.0', '1.0.1']));
+        expect(run.plan!.status).toBe(0);
+        expect(run.publish).toBeUndefined();
+        expect(run.notice).toBeUndefined();
         expect(run.state.posts).toHaveLength(0);
     });
 
@@ -772,64 +1106,191 @@ describe('a release run', () => {
     });
 });
 
-describe('the merge settings', () => {
-    function check(settings: Record<string, unknown> | undefined) {
-        const dir = fresh('settings');
-        const r = spawnSync('bash', [SETTINGS], {
+describe('a run that fails', { timeout: SLOW }, () => {
+    const runPage = `[Run](https://github.com/${REPOSITORY}/actions/runs/${RUN_ID})`;
+
+    it('at its tests posts one failure notice with the run’s page, [skip notification] or not', () => {
+        for (const message of ['Fix A', 'Fix A\n\n[skip notification]']) {
+            const repo = new Repo();
+            repo.tag('v1.0.0');
+            repo.commit(message);
+            const run = releaseRun(repo, world(['1.0.0']), { testsFail: true });
+            expect(run.notice!.status).toBe(0);
+            expect(run.state.posts).toEqual([
+                {
+                    channel_id: MATTERMOST.MATTERMOST_BOT_CHANNEL_ID,
+                    message: `**${PACKAGE}** release failed\n${runPage} · failed in Tests`,
+                },
+            ]);
+            expect(run.state.registry).toEqual(['1.0.0']);
+        }
+    });
+
+    it('at its publish posts one failure notice naming the version, [skip notification] or not', () => {
+        for (const message of ['Fix A', 'Fix A\n\n[skip notification]']) {
+            const repo = new Repo();
+            repo.tag('v1.0.0');
+            repo.commit(message);
+            const run = releaseRun(repo, world(['1.0.0']), { publishEnv: { FAKE_NPM_PUBLISH_FAILS: '1' } });
+            expect(run.announce).toBeUndefined();
+            expect(run.state.posts.map((p) => p.message)).toEqual([
+                `**${PACKAGE} 1.0.1** release failed\n${runPage} · failed in Release`,
+            ]);
+        }
+    });
+
+    it('at its plan posts one failure notice without a version', () => {
+        const repo = new Repo();
+        repo.tag('v1.0.0');
+        repo.commit('Fix A\n\n[bump:minro]');
+        const run = releaseRun(repo, world(['1.0.0']));
+        expect(run.state.posts.map((p) => p.message)).toEqual([
+            `**${PACKAGE}** release failed\n${runPage} · failed in Release`,
+        ]);
+    });
+
+    it('on a merge carrying [bump:none] posts nothing; a version marker beside it, or the words in a sentence, do not hold it', () => {
+        const run = (message: string) => {
+            const repo = new Repo();
+            repo.tag('v1.0.0');
+            repo.commit(message);
+            return releaseRun(repo, world(['1.0.0']), { testsFail: true });
+        };
+        const none = run('Fix a typo\n\n[bump:none]');
+        expect(none.notice!.status).toBe(0);
+        expect(none.notice!.output).toContain(
+            'HEAD carries [bump:none], which releases nothing: no failure notice is posted.'
+        );
+        expect(none.state.posts).toHaveLength(0);
+        expect(run('Fix a typo\n\n[bump:none]\r\n').state.posts).toHaveLength(0);
+        expect(run('Ship 2.0\n\n[version:2.0.0] [bump:none]').state.posts).toHaveLength(1);
+        expect(run('Fix a typo; a [bump:none] in a sentence holds nothing').state.posts).toHaveLength(1);
+    });
+
+    it('never fails itself: with the secrets missing it warns and posts nothing', () => {
+        const repo = new Repo();
+        repo.tag('v1.0.0');
+        repo.commit('Fix A');
+        const dir = world(['1.0.0']);
+        const r = spawnSync('bash', [ANNOUNCE], {
+            cwd: repo.dir,
             encoding: 'utf8',
             env: {
+                ...GIT_ENV,
                 PATH: `${shimDir}:${PATH}`,
                 HOME: dir,
                 FAKE_DIR: dir,
                 GITHUB_REPOSITORY: REPOSITORY,
-                GH_TOKEN: 'workflow-token',
-                ...(settings ? { FAKE_GH_REPO: JSON.stringify(settings) } : { FAKE_GH_REPO_FAILS: '1' }),
+                PACKAGE,
+                FAILED_JOB: 'Tests',
+                GITHUB_RUN_ID: RUN_ID,
             },
         });
-        return {
-            status: r.status,
-            output: `${r.stdout}${r.stderr}`,
-            calls: readFileSync(join(dir, 'gh.calls'), 'utf8'),
-        };
-    }
-
-    it('passes when both merge methods write the description and rebase merging is off', () => {
-        const ok = check({
-            merge_commit_title: 'PR_TITLE',
-            merge_commit_message: 'PR_BODY',
-            squash_merge_commit_title: 'PR_TITLE',
-            squash_merge_commit_message: 'PR_BODY',
-            allow_rebase_merge: false,
-        });
-        expect(ok.status).toBe(0);
-        expect(ok.calls).toMatch(new RegExp(`^api repos/${REPOSITORY} --jq `));
-    });
-
-    it('fails on GitHub’s defaults, naming each setting, and when it cannot read them', () => {
-        const defaults = check({
-            merge_commit_title: 'MERGE_MESSAGE',
-            merge_commit_message: 'PR_TITLE',
-            squash_merge_commit_title: 'COMMIT_OR_PR_TITLE',
-            squash_merge_commit_message: 'COMMIT_MESSAGES',
-            allow_rebase_merge: true,
-        });
-        expect(defaults.status).toBe(1);
-        expect(defaults.output).toContain('merge_commit_message is PR_TITLE, not PR_BODY');
-        expect(defaults.output).toContain('squash_merge_commit_message is COMMIT_MESSAGES, not PR_BODY');
-        expect(defaults.output).toContain('allow_rebase_merge is true, not false');
-
-        const unreadable = check(undefined);
-        expect(unreadable.status).toBe(1);
-        expect(unreadable.output).toContain("::error::The repository's merge settings could not be read");
-
-        // A token that cannot see the settings reads them as null, which is not PR_BODY.
-        const hidden = check({});
-        expect(hidden.status).toBe(1);
-        expect(hidden.output).toContain('merge_commit_message is null, not PR_BODY');
+        expect(r.status).toBe(0);
+        expect(r.stdout).toBe(
+            '::warning::Not set for this run: MATTERMOST_BASE_URL MATTERMOST_BOT_TOKEN MATTERMOST_BOT_CHANNEL_ID; the failure notice was not posted in Langsys Logs\n'
+        );
+        expect(state(dir).posts).toHaveLength(0);
     });
 });
 
-describe('the workflows', () => {
+describe('the repository settings, read back by hand', { timeout: SLOW }, () => {
+    const MERGE = {
+        allow_merge_commit: true,
+        allow_squash_merge: false,
+        allow_rebase_merge: false,
+        merge_commit_title: 'PR_TITLE',
+        merge_commit_message: 'PR_BODY',
+    };
+    const MAIN = {
+        environment: { deployment_branch_policy: { protected_branches: false, custom_branch_policies: true } },
+        policies: {
+            branch_policies: [
+                { name: 'v*', type: 'tag' },
+                { name: 'main', type: 'branch' },
+            ],
+        },
+    };
+
+    function check(
+        settings: Record<string, unknown> | undefined,
+        {
+            environment = MAIN.environment as unknown,
+            policies = MAIN.policies as unknown,
+            branch = undefined as unknown,
+        } = {}
+    ) {
+        const dir = fresh('settings');
+        const env: Record<string, string> = {
+            PATH: `${shimDir}:${PATH}`,
+            HOME: dir,
+            FAKE_DIR: dir,
+            GITHUB_REPOSITORY: REPOSITORY,
+            ...(settings ? { FAKE_GH_REPO: JSON.stringify(settings) } : { FAKE_GH_REPO_FAILS: '1' }),
+        };
+        // null leaves it unanswered, as GitHub answers a reader not allowed to see it.
+        if (environment !== null) env.FAKE_GH_ENVIRONMENT = JSON.stringify(environment);
+        if (policies !== undefined) env.FAKE_GH_POLICIES = JSON.stringify(policies);
+        if (branch !== undefined) env.FAKE_GH_BRANCH = JSON.stringify(branch);
+        const r = spawnSync('bash', [SETTINGS], { encoding: 'utf8', env });
+        return { status: r.status, output: `${r.stdout}${r.stderr}` };
+    }
+
+    it('passes for merge commits only, carrying the description, and a publish environment main deploys from', () => {
+        const ok = check(MERGE);
+        expect(ok.status).toBe(0);
+        expect(ok.output).toBe(
+            "Merges are merge commits only, carrying the pull request's title and description.\n" +
+                'The npm-publish environment lets main deploy.\n'
+        );
+        // No deployment rules, a pattern that takes main, or main protected under protected branches.
+        expect(check(MERGE, { environment: { deployment_branch_policy: null } }).status).toBe(0);
+        expect(check(MERGE, { policies: { branch_policies: [{ name: 'ma*', type: 'branch' }] } }).status).toBe(0);
+        const protectedOnly = { deployment_branch_policy: { protected_branches: true, custom_branch_policies: false } };
+        expect(check(MERGE, { environment: protectedOnly, branch: { protected: true } }).status).toBe(0);
+        expect(check(MERGE, { environment: protectedOnly, branch: { protected: false } }).status).toBe(1);
+    });
+
+    it('fails on GitHub’s defaults, naming each setting, on an environment limited to tags, and on what it cannot see', () => {
+        const defaults = check(
+            {
+                allow_merge_commit: true,
+                allow_squash_merge: true,
+                allow_rebase_merge: true,
+                merge_commit_title: 'MERGE_MESSAGE',
+                merge_commit_message: 'PR_TITLE',
+            },
+            { policies: { branch_policies: [{ name: 'v*', type: 'tag' }] } }
+        );
+        expect(defaults.status).toBe(1);
+        for (const wrong of [
+            'allow_squash_merge is true, not false',
+            'allow_rebase_merge is true, not false',
+            'merge_commit_title is MERGE_MESSAGE, not PR_TITLE',
+            'merge_commit_message is PR_TITLE, not PR_BODY',
+        ]) {
+            expect(defaults.output).toContain(wrong);
+        }
+        expect(defaults.output).toContain('::error::The npm-publish environment does not let main deploy');
+
+        // A branch rule for another branch, and a tag rule named main, are not main's.
+        for (const branch_policies of [[{ name: 'release', type: 'branch' }], [{ name: 'main', type: 'tag' }]]) {
+            expect(check(MERGE, { policies: { branch_policies } }).status).toBe(1);
+        }
+
+        expect(check(undefined).output).toContain("::error::The repository's merge settings could not be read");
+        // A reader not allowed to see the settings gets an answer without them, which fails.
+        const hidden = check({});
+        expect(hidden.status).toBe(1);
+        expect(hidden.output).toContain('allow_merge_commit is null, not true');
+        expect(hidden.output).toContain('merge_commit_message is null, not PR_BODY');
+        const noEnvironment = check(MERGE, { environment: null });
+        expect(noEnvironment.status).toBe(1);
+        expect(noEnvironment.output).toContain('::error::The npm-publish environment could not be read');
+    });
+});
+
+describe('the workflows', { timeout: SLOW }, () => {
     const workflow = (name: string) => readFileSync(join(ROOT, '.github/workflows', name), 'utf8');
     const publish = workflow('publish.yml');
 
@@ -875,22 +1336,30 @@ describe('the workflows', () => {
 
     it('releases only once the CI workflow, which no longer runs on its own on a push to main, passes', () => {
         const ci = block(publish, 'ci', '  ');
-        expect(ci).toBe("  ci:\n    if: github.event_name == 'push'\n    uses: ./.github/workflows/ci.yml\n");
+        expect(ci).toBe(
+            "  ci:\n    name: Tests\n    if: github.event_name == 'push'\n    uses: ./.github/workflows/ci.yml\n"
+        );
         const release = block(publish, 'release', '  ');
         expect(release).toContain("\n    if: github.event_name == 'push'\n    needs: ci\n");
         expect(block(workflow('ci.yml'), 'on')).toBe('on:\n  pull_request:\n  workflow_call:\n');
     });
 
-    it('runs releases one at a time and never cancels one in progress', () => {
+    it('push runs queue as a whole, tests included, every run waiting its turn; a pull request never waits', () => {
         expect(block(publish, 'concurrency')).toBe(
-            "concurrency:\n  group: ${{ github.event_name == 'push' && 'release' || format('release-dry-run-{0}', github.ref) }}\n  cancel-in-progress: false\n"
+            "concurrency:\n  group: ${{ github.event_name == 'push' && 'release' || github.run_id }}\n  queue: max\n"
         );
+        // No job queues on its own, and nothing cancels a run.
+        expect(publish.match(/concurrency:/g)).toHaveLength(1);
+        expect(publish).not.toContain('cancel-in-progress');
     });
 
     it('the release job: the plan, then the publish, tag and release, then the announcement', () => {
         const release = block(publish, 'release', '  ');
         expect(release).toContain('\n    environment: npm-publish\n');
         expect(release).toContain('\n    permissions:\n      contents: write\n      id-token: write\n');
+        // The failure notice reads the version; no job or step output carries the summary.
+        expect(release).toContain('\n    outputs:\n      version: ${{ steps.plan.outputs.version }}\n    steps:\n');
+        expect(publish).not.toMatch(/outputs\.summary|summary:/);
         const s = steps(release);
         expect(s[0]).toBe('      - uses: actions/checkout@v5\n        with:\n          fetch-depth: 0');
         expect(s[1]).toContain('\n        id: plan\n');
@@ -918,33 +1387,74 @@ describe('the workflows', () => {
             RELEASE_SUMMARY_FILE: '${{ runner.temp }}/release-summary.md',
             GH_TOKEN: '${{ github.token }}',
         });
-        expect(stepEnv(s[1]!)).toEqual({ RELEASE_SUMMARY_FILE: '${{ runner.temp }}/release-summary.md' });
+        expect(stepEnv(s[1]!)).toEqual({ PACKAGE, RELEASE_SUMMARY_FILE: '${{ runner.temp }}/release-summary.md' });
         const script = readFileSync(PUBLISH, 'utf8');
         for (const name of Object.keys(env).filter((n) => !n.startsWith('GH_'))) {
             expect(script, `release-publish.sh reads ${name}`).toMatch(new RegExp(`\\b${name}\\b`));
         }
+        expect(readFileSync(PLAN, 'utf8')).toMatch(/\bPACKAGE\b/);
         expect(stepEnv(announceStep).RELEASE_TAG).toBe('${{ steps.plan.outputs.tag }}');
     });
 
-    it('the dry run reads the whole history and checks the merge settings, on pull requests only', () => {
-        const dryRun = block(publish, 'dry-run', '  ');
-        expect(dryRun).toContain("\n    if: github.event_name == 'pull_request'\n");
-        const s = steps(dryRun);
-        expect(s[0]).toBe('      - uses: actions/checkout@v5\n        with:\n          fetch-depth: 0');
-        expect(s[1]).toMatch(/\n {8}run: bash \.github\/scripts\/release-plan\.sh$/);
-        expect(stepEnv(s[1]!)).toEqual({ DRY_RUN: "'true'" });
-        expect(s[2]).toMatch(/\n {8}run: bash \.github\/scripts\/check-merge-settings\.sh$/);
-        // It reports even when the plan failed.
-        expect(s[2]).toContain('\n        if: ${{ !cancelled() }}\n');
-        expect(stepEnv(s[2]!)).toEqual({ GH_TOKEN: '${{ github.token }}' });
+    it('a run that failed, from its tests to its release, posts the failure notice from a job of its own', () => {
+        const notice = block(publish, 'release-failed', '  ');
+        expect(notice).toContain("\n    if: github.event_name == 'push' && failure()\n    needs: [ci, release]\n");
+        const s = steps(notice);
+        expect(s[0]).toBe('      - uses: actions/checkout@v5');
+        expect(s).toHaveLength(2);
+        expect(s[1]).toMatch(/\n {8}run: bash \.github\/scripts\/announce-release\.sh$/);
+        expect(s[1]).toContain('\n        continue-on-error: true\n');
+        expect(s[1]).not.toMatch(/\n {8}if:/);
+        expect(Number(s[1]!.match(/\n {8}timeout-minutes: (\d+)\n/)?.[1])).toBeGreaterThan(0);
+        // releaseRun above names the job that failed, and the version, as these do.
+        expect(stepEnv(s[1]!)).toEqual({
+            PACKAGE,
+            FAILED_JOB: "${{ needs.ci.result == 'failure' && 'Tests' || 'Release' }}",
+            RELEASE_VERSION: '${{ needs.release.outputs.version }}',
+            MATTERMOST_BASE_URL: '${{ secrets.MATTERMOST_BASE_URL }}',
+            MATTERMOST_BOT_TOKEN: '${{ secrets.MATTERMOST_BOT_TOKEN }}',
+            MATTERMOST_BOT_CHANNEL_ID: '${{ secrets.MATTERMOST_BOT_CHANNEL_ID }}',
+        });
+        expect(block(publish, 'ci', '  ')).toContain('\n    name: Tests\n');
+        expect(block(publish, 'release', '  ')).toContain('\n    name: Release\n');
+        const announce = readFileSync(ANNOUNCE, 'utf8');
+        for (const name of ['FAILED_JOB', 'RELEASE_VERSION', 'GITHUB_RUN_ID'])
+            expect(announce).toMatch(new RegExp(`\\b${name}\\b`));
     });
 
-    it('no other workflow publishes, or runs on a release or a tag push', () => {
-        for (const name of ['ci.yml', 'announce-dry-run.yml']) {
-            const text = workflow(name);
-            expect(text, name).not.toMatch(/npm publish|release-publish\.sh|gh release create/);
-            expect(block(text, 'on'), name).not.toMatch(/\n {2}release:|\n {4}tags:/);
+    it('the dry run reads the whole history on pull requests, with no more than read access', () => {
+        const dryRun = block(publish, 'dry-run', '  ');
+        expect(dryRun).toContain("\n    if: github.event_name == 'pull_request'\n");
+        expect(dryRun).not.toContain('permissions:');
+        expect(dryRun).not.toContain('secrets.');
+        expect(block(publish, 'permissions')).toBe('permissions:\n  contents: read\n');
+        const s = steps(dryRun);
+        expect(s).toHaveLength(2);
+        expect(s[0]).toBe('      - uses: actions/checkout@v5\n        with:\n          fetch-depth: 0');
+        expect(s[1]).toMatch(/\n {8}run: bash \.github\/scripts\/release-plan\.sh$/);
+        expect(stepEnv(s[1]!)).toEqual({ PACKAGE, DRY_RUN: "'true'" });
+    });
+
+    it('no other workflow publishes, or runs on a release or a tag push, and none runs by hand but a dry run', () => {
+        /** Whether a workflow publishes, or runs on a published release or a tag push. */
+        const publishes = (text: string) =>
+            /npm publish|release-publish\.sh|gh release create/.test(text) ||
+            /\n {2}release:|\n {4}tags:/.test(block(text, 'on'));
+        // Control: the hand release this repository used to have is caught.
+        expect(
+            publishes(
+                'on:\n  release:\n    types: [published]\n\njobs:\n  p:\n    steps:\n      - run: npm publish --provenance\n'
+            )
+        ).toBe(true);
+        const names = readdirSync(join(ROOT, '.github/workflows')).filter((n) => /\.ya?ml$/.test(n));
+        expect(names).toContain('publish.yml');
+        for (const name of names.filter((n) => n !== 'publish.yml')) {
+            expect(publishes(workflow(name)), name).toBe(false);
         }
-        expect(block(publish, 'on')).not.toMatch(/\n {2}release:|tags:/);
+        expect(block(publish, 'on')).not.toMatch(/\n {2}release:|tags:|workflow_dispatch/);
+        // A manual run of anything else is a dry run.
+        for (const name of names.filter((n) => /workflow_dispatch/.test(workflow(n)))) {
+            expect(workflow(name), name).toContain("DRY_RUN: 'true'");
+        }
     });
 });

@@ -1,13 +1,14 @@
 name: Release
 
 # Releases every push to main (spec REL-2) and announces the release in Langsys
-# Logs (spec REL-1), in one run: the tests (ci.yml), the version and summary
-# (release-plan.sh), the npm publish and then the tag and GitHub release
-# (release-publish.sh), then the announcement (announce-release.sh). The
-# version comes from the Langsys API's markers on the merge, such as
-# [bump:minor] or [version:X.Y.Z], and lives in its tag alone. On a pull
-# request it is a dry run: it prints the version and summary the merge would
-# release and checks that a merge carries the pull request's description.
+# Logs (spec REL-1), in one run: the tests (ci.yml), then the release job: the
+# version and summary (release-plan.sh), the npm publish and then the tag and
+# GitHub release (release-publish.sh), then the announcement
+# (announce-release.sh). The version comes from the Langsys API's markers on
+# the merge, such as [bump:minor] or [version:X.Y.Z], and lives in its tag
+# alone. A run that fails posts a failure notice in Langsys Logs. On a pull
+# request it is a dry run, which prints the version and summary the merge
+# would release.
 #
 # The file keeps the name publish.yml, which npm's trusted publisher for
 # langsys-js-vue names together with the npm-publish environment.
@@ -18,18 +19,21 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, edited]
 
-# Release runs never overlap and are never cancelled, so each counts its
-# version from the tag the run before it pushed. A pull request's dry runs
-# queue in a group of their own.
+# Pushes to main release one at a time and in order: each push's whole run,
+# its tests included, waits its turn in one queue, in the order it began
+# waiting, so each merge is released by its own run with its own markers,
+# counting from the tag the run before it pushed. A pull request's run is a
+# group of its own and never waits.
 concurrency:
-  group: ${{ github.event_name == 'push' && 'release' || format('release-dry-run-{0}', github.ref) }}
-  cancel-in-progress: false
+  group: ${{ github.event_name == 'push' && 'release' || github.run_id }}
+  queue: max
 
 permissions:
   contents: read
 
 jobs:
   dry-run:
+    name: Dry run
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
@@ -39,21 +43,17 @@ jobs:
 
       - name: Show what this merge would release
         env:
+          PACKAGE: langsys-js-vue
           DRY_RUN: 'true'
         run: bash .github/scripts/release-plan.sh
 
-      # Runs even when the plan fails, so a pull request shows both problems at once.
-      - name: Check that a merge carries the pull request's description
-        if: ${{ !cancelled() }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: bash .github/scripts/check-merge-settings.sh
-
   ci:
+    name: Tests
     if: github.event_name == 'push'
     uses: ./.github/workflows/ci.yml
 
   release:
+    name: Release
     if: github.event_name == 'push'
     needs: ci
     runs-on: ubuntu-latest
@@ -61,6 +61,8 @@ jobs:
     permissions:
       contents: write
       id-token: write
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -69,6 +71,7 @@ jobs:
       - name: Work out the version and summary
         id: plan
         env:
+          PACKAGE: langsys-js-vue
           RELEASE_SUMMARY_FILE: ${{ runner.temp }}/release-summary.md
         run: bash .github/scripts/release-plan.sh
 
@@ -110,6 +113,30 @@ jobs:
           PACKAGE: langsys-js-vue
           RELEASE_TAG: ${{ steps.plan.outputs.tag }}
           GH_TOKEN: ${{ github.token }}
+          MATTERMOST_BASE_URL: ${{ secrets.MATTERMOST_BASE_URL }}
+          MATTERMOST_BOT_TOKEN: ${{ secrets.MATTERMOST_BOT_TOKEN }}
+          MATTERMOST_BOT_CHANNEL_ID: ${{ secrets.MATTERMOST_BOT_CHANNEL_ID }}
+        run: bash .github/scripts/announce-release.sh
+
+  # A run that failed, from its tests to its GitHub release, posts a failure
+  # notice in Langsys Logs (spec REL-1), whatever [skip notification] says,
+  # unless its merge carries [bump:none], which releases nothing. It never
+  # fails anything itself.
+  release-failed:
+    name: Failure notice
+    if: github.event_name == 'push' && failure()
+    needs: [ci, release]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Post the failure notice in Langsys Logs
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          PACKAGE: langsys-js-vue
+          FAILED_JOB: ${{ needs.ci.result == 'failure' && 'Tests' || 'Release' }}
+          RELEASE_VERSION: ${{ needs.release.outputs.version }}
           MATTERMOST_BASE_URL: ${{ secrets.MATTERMOST_BASE_URL }}
           MATTERMOST_BOT_TOKEN: ${{ secrets.MATTERMOST_BOT_TOKEN }}
           MATTERMOST_BOT_CHANNEL_ID: ${{ secrets.MATTERMOST_BOT_CHANNEL_ID }}

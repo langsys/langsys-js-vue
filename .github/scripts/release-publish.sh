@@ -20,8 +20,8 @@
 # A HEAD that already carries the tag is a re-run: it publishes only when npm
 # does not list the version yet, and makes the release only when the tag has
 # none, so a re-run never publishes twice and announces again. A HEAD without
-# the tag whose version npm already lists fails at the publish, since npm
-# refuses a version twice: a run published it and failed before its tag.
+# the tag whose version npm already lists never gets here: the plan fails on
+# it, since that version holds other code.
 
 set -euo pipefail
 
@@ -51,7 +51,10 @@ npm pkg set "version=$VERSION" || fail "The version could not be written into pa
 if $tagged && npm_lists; then
   echo "npm already lists $PACKAGE@$VERSION: nothing is published again."
 elif ! npm publish --provenance; then
-  fail "npm did not publish $PACKAGE@$VERSION, and no tag was pushed. If npm already lists it, a run published it and failed before its tag: push $TAG on that run's HEAD by hand, then re-run that run."
+  if $tagged; then
+    fail "npm did not publish $PACKAGE@$VERSION. $TAG is already on HEAD, so if npm lists the version, its answer did not reach this run: re-run it, and it publishes nothing and makes the release."
+  fi
+  fail "npm did not publish $PACKAGE@$VERSION, and no tag was pushed."
 else
   echo "Published $PACKAGE@$VERSION."
 fi

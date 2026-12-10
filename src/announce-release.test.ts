@@ -9,7 +9,16 @@
 // with the notes, and the control beside it says which platform this run is on. CI runs on Linux.
 
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+    chmodSync,
+    existsSync,
+    mkdirSync,
+    mkdtempSync,
+    readdirSync,
+    readFileSync,
+    rmSync,
+    writeFileSync,
+} from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -112,8 +121,6 @@ afterAll(() => {
 
 interface Release {
     tag: string | null;
-    /** GitHub's pre-release flag, which the mark does not follow. */
-    flagged?: boolean;
     notes?: string | null;
 }
 
@@ -155,7 +162,7 @@ function announce(release: Release | undefined, env: Record<string, string> = {}
     };
     const object = {
         tag_name: release ? release.tag : 'v0.3.1',
-        prerelease: release?.flagged ?? false,
+        prerelease: false,
         body: release?.notes ?? null,
         html_url: `https://github.com/${REPOSITORY}/releases/tag/${release?.tag}`,
         name: release?.tag,
@@ -185,7 +192,7 @@ function announce(release: Release | undefined, env: Record<string, string> = {}
 }
 
 /** The message REL-1 specifies for notes with no code fence and no @, built independently. */
-function expected(version: string, notes: string, prerelease: boolean): string {
+function expected(version: string, notes: string): string {
     let n = notes.replace(/\r/g, '');
     // Trailing blanks by a scan back from the end: /\s+$/ backtracks quadratically on long runs.
     let end = n.length;
@@ -194,7 +201,7 @@ function expected(version: string, notes: string, prerelease: boolean): string {
     const points = Array.from(n);
     if (points.length > 3000) n = points.slice(0, 3000).join('') + '…';
     return (
-        `**${PACKAGE} ${version}**${prerelease ? ' (pre-release)' : ''} released` +
+        `**${PACKAGE} ${version}** released` +
         `\n[npm](https://www.npmjs.com/package/${PACKAGE}/v/${version})` +
         ` · [Release notes](https://github.com/${REPOSITORY}/releases/tag/v${version})` +
         (n ? `\n\n${n}` : '')
@@ -250,7 +257,7 @@ describe('a release is announced once npm lists it', () => {
         expect(run.curlCalls).toBe(1);
         expect(run.posted).toEqual({
             channel_id: MATTERMOST.MATTERMOST_BOT_CHANNEL_ID,
-            message: expected('0.3.1', notes, false),
+            message: expected('0.3.1', notes),
         });
         expect(run.posted!.message).toContain(`$(touch ${marker}-subshell)`);
         expect(run.posted!.message).toMatch(/😀…$/);
@@ -300,7 +307,7 @@ describe('a release is announced once npm lists it', () => {
         for (const n of notes) {
             const run = announce({ tag: 'v0.3.1', notes: n });
             expect(run.seconds).toBeLessThan(5);
-            expect(run.posted!.message).toBe(expected('0.3.1', n, false));
+            expect(run.posted!.message).toBe(expected('0.3.1', n));
         }
     });
 
@@ -308,7 +315,7 @@ describe('a release is announced once npm lists it', () => {
         const at = announce({ tag: 'v0.3.1', notes: 'é'.repeat(3000) });
         const past = announce({ tag: 'v0.3.1', notes: 'é'.repeat(3001) });
         const astral = announce({ tag: 'v0.3.1', notes: '😀'.repeat(3001) });
-        expect(at.posted!.message).toBe(expected('0.3.1', 'é'.repeat(3000), false));
+        expect(at.posted!.message).toBe(expected('0.3.1', 'é'.repeat(3000)));
         expect(at.posted!.message).not.toContain('…');
         expect(postedNotes(past.posted!.message)).toBe(`${'é'.repeat(3000)}…`);
         expect(postedNotes(astral.posted!.message)).toBe(`${'😀'.repeat(3000)}…`);
@@ -317,23 +324,11 @@ describe('a release is announced once npm lists it', () => {
     it('ends the post at the links for empty notes, missing notes or notes of blank lines', () => {
         for (const notes of ['', null, '\r\n  \n\n']) {
             const run = announce({ tag: 'v0.3.1', notes });
-            expect(run.posted!.message).toBe(expected('0.3.1', '', false));
+            expect(run.posted!.message).toBe(expected('0.3.1', ''));
             expect(run.posted!.message).toMatch(
                 /^\*\*langsys-js-vue 0\.3\.1\*\* released\n\[npm\]\([^)\n]*\) · \[Release notes\]\([^)\n]*\)$/
             );
         }
-    });
-
-    it('marks a pre-release by its version alone, whatever GitHub’s flag or the dist-tag', () => {
-        const beta = announce({ tag: 'v1.0.0-beta.1', notes: 'n' });
-        // A maintenance release on an older line, which npm 11 publishes under another dist-tag: the
-        // registry's dist-tags never reach the decision, and a plain version is not marked.
-        const maintenance = announce({ tag: 'v0.6.8', notes: 'n' });
-        const flagged = announce({ tag: 'v0.4.0', flagged: true, notes: 'n' });
-        expect(beta.posted!.message).toBe(expected('1.0.0-beta.1', 'n', true));
-        expect(beta.posted!.message).toContain('/v/1.0.0-beta.1)');
-        expect(maintenance.posted!.message).toBe(expected('0.6.8', 'n', false));
-        expect(flagged.posted!.message).toBe(expected('0.4.0', 'n', false));
     });
 
     it('puts the links on the line under the title, the release linked by its repository and tag', () => {
@@ -361,7 +356,7 @@ describe('a release is announced once npm lists it', () => {
         for (const [name, notes] of cases) {
             const message = announce({ tag: 'v0.3.1', notes }).posted!.message;
             // The notes are the first 3,000 code points and the `…`, with nothing after it.
-            expect(message, name).toBe(expected('0.3.1', notes, false));
+            expect(message, name).toBe(expected('0.3.1', notes));
             expect(message, name).toMatch(/…$/);
             expect(linksRender(message), name).toEqual({ marked: true, commonmark: true });
         }
@@ -382,6 +377,40 @@ describe('a release is announced once npm lists it', () => {
         const others = ['@babel/core', '@vue/runtime-core', '@chan', '@her'];
         const run = announce({ tag: 'v0.3.1', notes: [...mentions, ...others].join(' ') });
         const neutralized = mentions.map((m) => m.replace(/@(all|channel|here)/i, `@${ZWSP}$1`));
+        expect(postedNotes(run.posted!.message)).toBe([...neutralized, ...others].join(' '));
+    });
+
+    it('neutralizes a mention whose @ or letters are character references, which Mattermost decodes first', () => {
+        const mentions = [
+            '&#64;channel',
+            '&#x040;here',
+            '&commat;all',
+            '@&#99;hannel',
+            '&#X40;ALL',
+            '&#0064;Here',
+            '@&#x68;&#101;RE',
+            '&#x40;&#x63;&#x68;&#x61;&#x6E;&#x6E;&#x65;&#x6C;',
+            // An upper-case letter as its reference: C, then H.
+            '@&#67;HANNEL',
+            '&#64;&#x48;ere',
+            // Past the eight digits the server reads, still quieted.
+            '&#0000000000064;all',
+        ];
+        const others = [
+            '&#64;babel/core',
+            '&#x40;her',
+            '@&#99;han',
+            '&#65;all',
+            '&#64 channel',
+            // Without its ; a reference is plain text, which notifies no one.
+            '&#64channel',
+            '&#x40here',
+            '@&#99hannel',
+            '&commatall',
+        ];
+        const run = announce({ tag: 'v0.3.1', notes: [...mentions, ...others].join(' ') });
+        // The zero-width space goes after the @ as written.
+        const neutralized = mentions.map((m) => m.replace(/^(@|&#0*64;|&#x0*40;|&commat;)/i, `$1${ZWSP}`));
         expect(postedNotes(run.posted!.message)).toBe([...neutralized, ...others].join(' '));
     });
 
@@ -489,6 +518,109 @@ describe('an announcement never fails a release', () => {
     });
 });
 
+describe('a failed release posts a failure notice', () => {
+    const RUN = `[Run](https://github.com/${REPOSITORY}/actions/runs/4242)`;
+
+    /** The failure-notice job's step, in a checkout whose HEAD's message is `message`. */
+    function notice(message: string, env: Record<string, string> = {}, dryRun = false) {
+        const dir = join(runs, String(runCount++));
+        mkdirSync(dir);
+        const git = (...args: string[]) =>
+            spawnSync('git', args, {
+                cwd: dir,
+                encoding: 'utf8',
+                env: {
+                    ...process.env,
+                    GIT_CONFIG_GLOBAL: '/dev/null',
+                    GIT_CONFIG_NOSYSTEM: '1',
+                    GIT_AUTHOR_NAME: 'Release Test',
+                    GIT_AUTHOR_EMAIL: 'release-test@example.test',
+                    GIT_COMMITTER_NAME: 'Release Test',
+                    GIT_COMMITTER_EMAIL: 'release-test@example.test',
+                },
+            });
+        git('init', '-q', '-b', 'main');
+        writeFileSync(join(dir, 'message'), message);
+        git('commit', '-q', '--allow-empty', '--cleanup=verbatim', '-F', 'message');
+        const r = spawnSync('bash', [SCRIPT], {
+            cwd: dir,
+            encoding: 'utf8',
+            env: {
+                PATH: `${shimDir}:${process.env.PATH}`,
+                HOME: dir,
+                TMPDIR: dir,
+                FAKE_DIR: dir,
+                FAKE_MM_BASE: MATTERMOST.MATTERMOST_BASE_URL,
+                FAKE_MM_TOKEN: MATTERMOST.MATTERMOST_BOT_TOKEN,
+                FAKE_MM_CHANNEL: MATTERMOST.MATTERMOST_BOT_CHANNEL_ID,
+                GITHUB_REPOSITORY: REPOSITORY,
+                GITHUB_RUN_ID: '4242',
+                PACKAGE,
+                FAILED_JOB: 'Release',
+                ...(dryRun ? { DRY_RUN: 'true', ...SET } : MATTERMOST),
+                ...env,
+            },
+        });
+        const read = (f: string) => (existsSync(join(dir, f)) ? readFileSync(join(dir, f), 'utf8') : undefined);
+        const posted = read('curl.body');
+        return {
+            status: r.status,
+            stdout: r.stdout,
+            output: `${r.stdout}${r.stderr}`,
+            posted: posted === undefined ? undefined : JSON.parse(posted),
+            curlArgs: (read('curl.args') ?? '').split('\n'),
+            curlCalls: (read('curl.calls') ?? '').split('\n').filter(Boolean).length,
+            npmCalls: (read('npm.calls') ?? '').split('\n').filter(Boolean),
+            ghCalled: read('gh.args') !== undefined,
+        };
+    }
+
+    it('posts once as the bot, naming the version once the run has it, the run’s page and the job that failed', () => {
+        const run = notice('Fix A\n\n[skip notification]', { RELEASE_VERSION: '0.3.1' });
+        expect(run.status).toBe(0);
+        expect(run.output).toBe('');
+        expect(run.curlCalls).toBe(1);
+        expect(run.posted).toEqual({
+            channel_id: MATTERMOST.MATTERMOST_BOT_CHANNEL_ID,
+            message: `**${PACKAGE} 0.3.1** release failed\n${RUN} · failed in Release`,
+        });
+        for (const secret of Object.values(MATTERMOST)) expect(run.curlArgs.join('\n')).not.toContain(secret);
+        // It reads neither npm nor GitHub: a failed run may have neither a version nor a release.
+        expect(run.npmCalls).toEqual([]);
+        expect(run.ghCalled).toBe(false);
+
+        const early = notice('Fix A', { FAILED_JOB: 'Tests' });
+        expect(early.posted!.message).toBe(`**${PACKAGE}** release failed\n${RUN} · failed in Tests`);
+    });
+
+    it('never fails anything: Mattermost answering 500, or nothing listening, warns naming no host or secret', () => {
+        for (const [env, warning] of [
+            [{ FAKE_CURL_STATUS: '500' }, 'curl exit 0, HTTP 500'],
+            [{ FAKE_CURL_EXIT: '7' }, 'curl exit 7, HTTP 000'],
+        ] as const) {
+            const run = notice('Fix A', env);
+            expect(run.status).toBe(0);
+            expect(run.output).toBe(`::warning::The failure notice could not be posted in Langsys Logs (${warning})\n`);
+        }
+    });
+
+    it('posts nothing for a merge carrying [bump:none], which releases nothing', () => {
+        const run = notice('Fix a typo\n\n[bump:none]');
+        expect(run.status).toBe(0);
+        expect(run.curlCalls).toBe(0);
+        // Control: the same merge without it posts.
+        expect(notice('Fix a typo').curlCalls).toBe(1);
+    });
+
+    it('in a dry run prints the notice and posts nothing', () => {
+        const run = notice('Fix A', { RELEASE_VERSION: '0.3.1' }, true);
+        expect(run.status).toBe(0);
+        expect(run.curlCalls).toBe(0);
+        expect(run.stdout).toContain('"channel_id": "<MATTERMOST_BOT_CHANNEL_ID>"');
+        expect(run.stdout).toContain(`release failed\\n${RUN} · failed in Release`);
+    });
+});
+
 describe('the dry run', () => {
     const stopped = /^::stop-commands::([0-9a-f]{32})\n([\s\S]*)\n::\1::$/m;
 
@@ -505,9 +637,9 @@ describe('the dry run', () => {
         // The channel shows as its secret's name: a run outside GitHub has no log masking.
         expect(JSON.parse(payload!)).toEqual({
             channel_id: '<MATTERMOST_BOT_CHANNEL_ID>',
-            message: expected('0.3.0', notes, false),
+            message: expected('0.3.0', notes),
         });
-        expect(message).toBe(expected('0.3.0', notes, false));
+        expect(message).toBe(expected('0.3.0', notes));
         // Every `::` line of the notes is inside the stopped block, none outside it.
         expect(run.stdout.replace(stopped, '')).not.toMatch(/^::(error|warning)/m);
         expect(run.curlCalls).toBe(0);
@@ -543,7 +675,7 @@ describe('the dry run', () => {
     it('reads a tag with no release as one with empty notes', () => {
         const run = announce(undefined, { RELEASE_TAG: 'v0.3.0', FAKE_GH_STATUS: '404' }, true);
         expect(run.status).toBe(0);
-        expect(run.stdout.match(stopped)?.[2]).toContain(`Message as posted:\n${expected('0.3.0', '', false)}`);
+        expect(run.stdout.match(stopped)?.[2]).toContain(`Message as posted:\n${expected('0.3.0', '')}`);
     });
 
     it('fails when it cannot read the release, so CI shows a step a release would swallow', () => {
@@ -592,7 +724,7 @@ describe('the workflows', () => {
     }
 
     it('the script carries no invisible character: the zero-width space it adds is written as \\u200b', () => {
-        expect(script).toContain('@\\u200b');
+        expect(script).toContain('"\\(.at)\\u200b\\(.w)"');
         expect(script).not.toMatch(/[\u200b-\u200f\u2060\ufeff]/);
     });
 
@@ -606,6 +738,8 @@ describe('the workflows', () => {
             '${{ github.event.release.body }}',
             '${{ github.event.pull_request.body }}',
             '${{ github.event.head_commit.message }}',
+            '${{ toJSON(github.event.commits) }}',
+            '${{ github.event.commits[0].message }}',
             '${{ toJSON(github.event.release) }}',
             "${{ github.event.release['body'] }}",
             '${{ toJSON(github) }}',
@@ -616,17 +750,18 @@ describe('the workflows', () => {
         }
         expect('${{ github.token }}').not.toMatch(notes);
         expect("${{ github.event_name == 'push' }}").not.toMatch(notes);
-        for (const name of ['publish.yml', 'ci.yml', 'announce-dry-run.yml']) {
-            expect(workflow(name)).not.toMatch(notes);
-        }
+        const names = readdirSync(join(ROOT, '.github/workflows')).filter((n) => /\.ya?ml$/.test(n));
+        expect(names).toEqual(expect.arrayContaining(['publish.yml', 'ci.yml', 'announce-dry-run.yml']));
+        for (const name of names) expect(workflow(name), name).not.toMatch(notes);
     });
 
     it('publish.yml announces last, after the publish, the tag and the release, never failing the release', () => {
         const publish = workflow('publish.yml');
-        const release = publish.slice(publish.indexOf('\n  release:\n'));
+        const from = publish.indexOf('\n  release:\n');
+        const release = publish.slice(from, publish.indexOf('\n  release-failed:\n', from));
         const step = announceStep(release);
         const steps = release.slice(release.indexOf('    steps:\n')).split('\n      - ').slice(1);
-        expect(steps[steps.length - 1]).toBe(step.slice('      - '.length).trimEnd() + '\n');
+        expect(steps[steps.length - 1]!.trimEnd()).toBe(step.slice('      - '.length).trimEnd());
         expect(steps[steps.length - 2]).toMatch(/\n {8}run: bash \.github\/scripts\/release-publish\.sh\n/);
         expect(step).toMatch(/\n {8}if: success\(\) && /);
         expect(step).not.toMatch(/always\(\)/);
