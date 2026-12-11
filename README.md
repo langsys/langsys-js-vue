@@ -526,7 +526,15 @@ Values are converted to Langsys syntax as they are read: `{{name}}` becomes `{na
 
 **Numbers are formatted for the locale.** vue-i18n and i18next print a number param as it is; Langsys formats it with the locale's grouping, so `t('footer.copyright', { year: 2026 })` on `© {year} …` shows `© 2,026` in English and `© 2 026` in French. Pass a year, an ID or an order number as a string (`{ year: '2026' }`) to keep it as written.
 
-**Keep the translations you already have.** Before deleting `es.json`, `fr.json` and the rest, send them to Langsys as human translations, so they show at once and aren't machine-translated again. No JavaScript package does this yet: register each phrase with its translations through `POST /api/translatable-items` (each item's `translations` list, one `{ locale, translation }` per language), or use the PHP SDK's `importLegacyTranslations()`. The answer counts the translations saved and those skipped for the plan's human-translation word limit (`human_translations_saved`, `human_translations_skipped`).
+**Keep the translations you already have.** Before deleting `es.json`, `fr.json` and the rest, import them once, so they show in the Translation Manager as human translations instead of being machine-translated again. The import runs in Node, in a build step or a shell, because it needs a key that can write, which never belongs in a browser:
+
+```sh
+# LANGSYS_PROJECT_ID and LANGSYS_API_KEY come from the environment: a CI secret, or an env file the shell loads.
+npx -p langsys-js-typescript langsys-import \
+    --source src/locales/en.json --target es-es=src/locales/es.json --target fr-fr=src/locales/fr.json --format vue-i18n
+```
+
+Each key registers as the phrase `t()` registers for it, with each target file's value for the same key as its translation. A target value the conversion can't express, and anything past the organization's human-translation word limit, is left for machine translation, and the command lists or counts it. `--dry-run` lists what would be sent, with no key and no request. The same import is `importLegacyTranslations()` from `langsys-js-typescript/import`, and [langsys-js-typescript's README](https://github.com/langsys/langsys-js-typescript#keeping-the-translations-you-already-have) has the rest of its options.
 
 ## Server messages
 
