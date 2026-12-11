@@ -8,23 +8,31 @@
 # Environment:
 #   PACKAGE               the npm package, every listed version of which a new
 #                         version must exceed
+#   GITHUB_REPOSITORY     owner/repo, which Actions sets: where a commit's pull
+#                         request is looked up
 #   DRY_RUN               "true": a pull request's dry run. HEAD is the merge
 #                         GitHub tests the pull request as, which brings the
 #                         branch's commits as the merge will, and the pull
-#                         request's title and description, read from the event
-#                         file, stand for the merge's message, as the
-#                         repository's merge settings write it.
+#                         request, read from the event file, stands for the
+#                         merge as the repository's merge settings write it:
+#                         its title and number, `<title> (#<number>)`, as the
+#                         subject line, and its description as the text.
 #   GITHUB_EVENT_PATH     a dry run's event file, which holds the pull
 #                         request
 #   GITHUB_OUTPUT         where the outputs go, as Actions reads them:
 #                         release (true or false), version, tag, notify
 #   RELEASE_SUMMARY_FILE  where the summary is written
 #
-# The markers are the Langsys API's, read as release-markers.sh says. HEAD's
-# directive lines decide; only when they hold no version marker do the
-# directive lines of every commit since the last version tag, with
-# [bump:none] taken out, since only HEAD withholds a release. The first found
-# decides: [version:X.Y.Z], then [bump:none] (nothing is released),
+# The markers are the Langsys API's, read as release-markers.sh says, from each
+# commit's subject line and its text: below the subject line, a merge is read
+# through its pull request's description, since GitHub writes the merge
+# commit's body wrapped at 72 characters. A lookup that fails fails the run.
+# HEAD's directive lines decide; only when they hold no version marker do the
+# directive lines of every commit since the last version tag, with [bump:none]
+# taken out, since only HEAD withholds a release. In a dry run, a directive
+# line of the description longer than 72 characters (code points, indentation
+# counted) fails it, since the merge commit would hold it split and the
+# release would never read it. The first found decides: [version:X.Y.Z], then [bump:none] (nothing is released),
 # [bump:major], [bump:minor], [bump:patch]; none is a patch. Any other
 # [version:...] or [bump:...] on a directive line read fails the run.
 #
@@ -39,11 +47,13 @@
 # main can hold changes past that tag that a computed version would misname,
 # and a repository with no version tag chooses its first. A HEAD that already
 # carries a vX.Y.Z tag is released as that version whatever its markers say,
-# without these checks, so a run can be re-run.
+# without these checks, so a run can be re-run; it fails only when npm lacks
+# that version and lists a higher one, since npm refuses to publish below its
+# latest version without another dist-tag.
 #
-# The summary is HEAD's body without its directive lines when a directive line
-# of HEAD holds [deploy_summary] (the pull request's description); otherwise,
-# or when that leaves nothing, the subjects of the commits since the last
+# The summary is HEAD's text without its directive lines when a directive line
+# of HEAD holds [deploy_summary] (for a merge, the pull request's description
+# as written); otherwise, or when that leaves nothing, the subjects of the commits since the last
 # version tag as a list of at most 15, newest first, without merge commits,
 # subjects that start "Release v", "[bump:" or "[version:", and commits with
 # [skip changelog] on a directive line. The release is not announced when a
@@ -64,8 +74,9 @@ set -euo pipefail
 # A file only release on merge has: a last version tagged on a commit
 # without it was not released on a merge.
 MARKERS_PATH=.github/scripts/release-markers.sh
-# The pattern deploy-server.sh removes directive lines from a summary with.
-SUMMARY_DIRECTIVE='^[[:space:]]*(\[[^][]+\][[:space:]]*)+$'
+# How wide GitHub wraps a merge commit's body, in characters: the longest a
+# directive line of a description can be and reach the merge commit whole.
+WRAP_COLUMNS=72
 VERSION='^([0-9]+)\.([0-9]+)\.([0-9]+)$'
 VERSION_TAG='^v[0-9]+\.[0-9]+\.[0-9]+$'
 
@@ -78,6 +89,28 @@ fail() {
 }
 
 summary_file=${RELEASE_SUMMARY_FILE:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}/release-summary.md}
+
+# Each commit's directive lines, once read, by its hash.
+read_commits=$(mktemp -d) || fail "The plan could not create a temporary directory"
+trap 'rm -rf "$read_commits"' EXIT
+
+# Sets COMMIT_DIRECTIVES to the directive lines of commit $1, whose message is
+# $2: HEAD's as read below, any other's through its pull request, once.
+commit_directives() {
+  if [ "$1" = "$head" ]; then
+    COMMIT_DIRECTIVES=$head_directives
+  elif [ -f "$read_commits/$1" ]; then
+    COMMIT_DIRECTIVES=$(< "$read_commits/$1")
+  else
+    read_commit "$1" "$2" || lookup_failed "$1"
+    COMMIT_DIRECTIVES=$DIRECTIVES
+    printf '%s' "$COMMIT_DIRECTIVES" > "$read_commits/$1" || fail "The plan could not keep what it read of ${1:0:7}"
+  fi
+}
+
+lookup_failed() {
+  fail "The pull request that merged ${1:0:7} could not be looked up with gh api, so the markers and notes it carries could not be read. Nothing is released."
+}
 
 # Whether version $1 is above version $2.
 version_above() {
@@ -147,24 +180,41 @@ release_nothing() {
 }
 
 [ -n "${PACKAGE:-}" ] || fail "PACKAGE names no package"
-git rev-parse --verify -q HEAD > /dev/null || fail "There is no HEAD to release"
+[ -n "${GITHUB_REPOSITORY:-}" ] || fail "GITHUB_REPOSITORY names no repository"
+head=$(git rev-parse --verify -q HEAD) || fail "There is no HEAD to release"
 
-# HEAD's message, and its body, which [deploy_summary] makes the summary. A
-# description written in the browser ends its lines with CRLF.
+# HEAD's directive lines, and its notes, which [deploy_summary] makes the
+# summary. A description written in the browser ends its lines with CRLF.
 if $dry; then
   [ -n "${GITHUB_EVENT_PATH:-}" ] || fail "A dry run reads the pull request from the event file, and there is none"
   title=$(jq -r '.pull_request.title // ""' "$GITHUB_EVENT_PATH") \
     || fail "The pull request could not be read from the event file"
-  body=$(jq -r '.pull_request.body // ""' "$GITHUB_EVENT_PATH") \
+  number=$(jq -r '.pull_request.number // ""' "$GITHUB_EVENT_PATH") \
     || fail "The pull request could not be read from the event file"
-  message="$title"$'\n\n'"$body"
+  [[ $number =~ ^[0-9]+$ ]] || fail "The event file names no pull request number"
+  description=$(jq -r '.pull_request.body // ""' "$GITHUB_EVENT_PATH") \
+    || fail "The pull request could not be read from the event file"
+  # The merge's subject line as GitHub writes it, and its text, the
+  # description: nothing to look up.
+  SUBJECT="${title//$CR/} (#$number)"
+  TEXT=${description//$CR/}
+  DIRECTIVES=$(lines_matching "$SUBJECT"$'\n'"$TEXT" "$DIRECTIVE")
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    # Characters are code points, which jq counts whatever the locale.
+    length=$(jq -n --arg line "$line" '$line | length') || fail "A directive line of the description could not be measured"
+    if [ "$length" -gt "$WRAP_COLUMNS" ]; then
+      fail "A directive line of the description is $length characters long, and GitHub wraps the merge commit at $WRAP_COLUMNS, so the merge would hold it split and the release would not read it: $line"
+    fi
+  done <<< "$(lines_matching "$TEXT" "$DIRECTIVE")"
 else
-  message=$(git log -1 --format=%B HEAD)
-  body=$(git log -1 --format=%b HEAD)
+  read_commit "$head" "$(git log -1 --format=%B HEAD)" || lookup_failed "$head"
 fi
-message=${message//$CR/}
-body=${body//$CR/}
-head_directives=$(lines_matching "$message" "$DIRECTIVE")
+head_directives=$DIRECTIVES
+head_notes=""
+if holds '[deploy_summary]' "$head_directives"; then
+  head_notes=$(lines_matching "$TEXT" "$SUMMARY_DIRECTIVE" keep)
+fi
 
 head_tag=$(highest_version_tag "$(git tag --points-at HEAD)" "")
 if [ -n "$head_tag" ]; then
@@ -172,6 +222,18 @@ if [ -n "$head_tag" ]; then
   how="HEAD already carries $head_tag, so its run is released again as that version"
   # The summary counts from the release before it on HEAD's line.
   last_tag=$(highest_version_tag "$(git tag --merged HEAD)" "$head_tag")
+  # A re-run publishes the version only when npm lacks it, and never below the
+  # highest version npm lists, which npm refuses without another dist-tag.
+  read_listed_versions
+  if ! grep -qxF "$version" <<< "$listed"; then
+    while IFS= read -r one; do
+      core=${one%%[-+]*}
+      [[ $core =~ $VERSION ]] || continue
+      if version_above "$core" "$version"; then
+        fail "$head_tag is on HEAD, and npm lacks $version but lists $PACKAGE@$one, above it: a re-run never publishes below the highest version npm lists. Nothing is released."
+      fi
+    done <<< "$listed"
+  fi
 else
   last_tag=$(highest_version_tag "$(git tag -l 'v*')" "")
   if [ -n "$last_tag" ] && ! git merge-base --is-ancestor "$last_tag" HEAD; then
@@ -189,8 +251,18 @@ if [ -z "$head_tag" ]; then
   head_marker=$(bump_marker "$head_directives" "none major minor patch")
   marker=$head_marker
   if [ -z "$marker" ]; then
-    # A merge commit's markers count here too: only HEAD withholds a release.
-    range_directives=$(directive_lines "$(git log --format=%B "$range")")
+    # Every commit's markers since the last tag, a merge's too: only HEAD
+    # withholds a release. HEAD's are the ones read above, which in a dry run
+    # are the pull request's, not those of the merge GitHub tests it as.
+    range_directives=""
+    log=$(git log --format=$'%x1e%H%x1f%B' "$range")
+    while IFS= read -r -d $'\x1e' record || [ -n "${record:-}" ]; do
+      if [ -n "$record" ]; then
+        commit_directives "${record%%$'\x1f'*}" "${record#*$'\x1f'}"
+        range_directives+=$'\n'$COMMIT_DIRECTIVES
+      fi
+      record=""
+    done <<< "$log"
     refuse_invalid "$range_directives"
     marker=$(bump_marker "$range_directives" "major minor patch")
   fi
@@ -243,24 +315,26 @@ fi
 # The summary.
 summary=""
 if holds '[deploy_summary]' "$head_directives"; then
-  # Command substitution drops the trailing newlines; the summary ends in one.
-  summary=$(lines_matching "$body" "$SUMMARY_DIRECTIVE" keep)
-  summary=${summary:+$summary$'\n'}
+  # Command substitution dropped the trailing newlines; the summary ends in one.
+  summary=${head_notes:+$head_notes$'\n'}
 fi
 if [[ ! $summary =~ [^[:space:]] ]]; then
   # The commits since the last tag, merge commits left out: each record is
-  # its subject, a unit separator and its message.
-  log=$(git log --no-merges --format=$'%x1e%s%x1f%B' "$range")
+  # its hash, its subject and its message, apart by unit separators.
+  log=$(git log --no-merges --format=$'%x1e%H%x1f%s%x1f%B' "$range")
   log=${log//$CR/}
   summary=""
   count=0
   while [ "$count" -lt 15 ] && IFS= read -r -d $'\x1e' record || [ -n "${record:-}" ]; do
     if [ -n "$record" ]; then
+      sha=${record%%$'\x1f'*}
+      record=${record#*$'\x1f'}
       subject=${record%%$'\x1f'*}
       case "$subject" in
         "Release v"* | "[bump:"* | "[version:"*) ;;
         *)
-          if ! holds '[skip changelog]' "$(lines_matching "${record#*$'\x1f'}" "$DIRECTIVE")"; then
+          commit_directives "$sha" "${record#*$'\x1f'}"
+          if ! holds '[skip changelog]' "$COMMIT_DIRECTIVES"; then
             summary+="- $subject"$'\n'
             count=$((count + 1))
           fi

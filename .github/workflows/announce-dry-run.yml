@@ -4,7 +4,8 @@ name: Release announcement (dry run)
 # script the release run in publish.yml runs, against the latest release on
 # every push and pull request, and by hand for a tag. It prints the payload,
 # which of the three Mattermost secrets are set, and whether npm lists the
-# version. It is handed only whether each secret is set, never a value.
+# version. It is handed only whether each secret is set, never a value. It
+# reads this run's start for the Duration line, with actions: read.
 
 on:
   push:
@@ -21,6 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v5
 

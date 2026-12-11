@@ -1,3 +1,5 @@
+import { expect } from 'vitest';
+
 /**
  * What the stand-ins for npm, GitHub and Mattermost share, for the release tests (REL-1, REL-2).
  * Spec CONF-2 counts those tests as evidence only if the stand-ins for the services they talk to
@@ -71,3 +73,46 @@ if [ "$o" != /dev/null ]; then printf '{"status_code": %s}' "$status"; fi
 if [ "$w" = '%{http_code}' ]; then printf '%s' "$status"; fi
 exit 0
 `;
+
+/**
+ * A pull request's description as GitHub writes it into the merge commit's body: each line longer
+ * than 72 columns broken at its spaces, the lines a break makes starting at the margin, whatever
+ * the indentation of the line they came from.
+ */
+export function githubWrap(text: string, width = 72): string {
+    return text
+        .split('\n')
+        .flatMap((line) => {
+            if (line.length <= width) return [line];
+            const indent = line.match(/^\s*/)![0];
+            const words = line.slice(indent.length).split(' ');
+            const lines: string[] = [];
+            let current = indent + words.shift()!;
+            for (const word of words) {
+                if (`${current} ${word}`.length <= width) current += ` ${word}`;
+                else {
+                    lines.push(current);
+                    current = word;
+                }
+            }
+            return [...lines, current];
+        })
+        .join('\n');
+}
+
+/** A run's start `seconds` ago, as GitHub writes `run_started_at`. */
+export function startedAgo(seconds: number): string {
+    return new Date(Date.now() - seconds * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+}
+
+/**
+ * The post with its Duration line, which counts real seconds, checked against a run that started
+ * `seconds` ago and written as exactly that, so the rest compares whole.
+ */
+export function settled(message: string, seconds = 42): string {
+    const m = message.match(/\n`Duration` (\d+)s(?=\n|$)/);
+    expect(m, 'a Duration line').not.toBeNull();
+    expect(Number(m![1])).toBeGreaterThanOrEqual(seconds);
+    expect(Number(m![1])).toBeLessThan(seconds + 30);
+    return message.replace(/\n`Duration` \d+s(?=\n|$)/, `\n\`Duration\` ${seconds}s`);
+}

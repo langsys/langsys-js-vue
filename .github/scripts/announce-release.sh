@@ -23,13 +23,40 @@
 #   NPM_WAIT_SECONDS           how long to wait for npm to list the version (300)
 #   NPM_POLL_SECONDS           how long to pause between reads (10)
 #   FAILED_JOB                 the failure notice: the job that failed, in a
-#                              run that failed; with it, the script posts
-#                              `**<package>** release failed` (with the version
-#                              when RELEASE_VERSION has it) and a link to the
-#                              run (GITHUB_RUN_ID), whatever HEAD's markers say,
-#                              unless HEAD's merge carries [bump:none], which
-#                              releases nothing
+#                              run that failed; with it, the script posts the
+#                              notice whatever HEAD's markers say, unless HEAD
+#                              carries [bump:none], which releases nothing,
+#                              read as the release reads it (release-markers.sh)
 #   RELEASE_VERSION            the failed run's version, once it had one
+#   GITHUB_RUN_ID              this run, which Actions sets: the failure
+#                              notice links it, and both posts give the whole
+#                              seconds since it started, read with gh api
+#                              (actions: read), as their Duration line
+#
+# Both posts take the Langsys API's deploy-notice layout: a heading, then one
+# line per fact, each named in code, in the deploy notice's order. A release:
+#
+#   ##### <package> - :rocket: Release v<version> successful
+#   `Version` <version>
+#   `Duration` <seconds>s
+#   `Registry` [npm](<the version on npm>)
+#   `Release notes` [GitHub](<the GitHub release>)
+#
+#   **Changes:**
+#   <the release notes>
+#
+# with the blank line and **Changes:** left out for empty notes, so the post
+# ends at its last fact. A failure:
+#
+#   ##### <package> - :rotating_light: Release v<version> failed
+#   `Version` <version>
+#   `Failed at` <the job that failed>
+#   `Run` [<run id>](<the run's page>)
+#   `Duration` <seconds>s
+#
+# where a run that failed before it had a version reads `Release failed` and
+# has no Version line. A run whose start cannot be read has no Duration line,
+# and outside GitHub there is none.
 #
 # The release is read back with `gh api` into a file as {"release": …}, by a
 # run and a dry run alike, so both read release.tag_name and release.body the
@@ -42,8 +69,8 @@
 # after the @, its @ or letters written as character references too, so a
 # release never notifies the whole channel, and builds the
 # JSON, so nothing in the notes can break the payload or reach the shell. The
-# links come above the notes, so a code block or list the cut leaves open runs
-# to the end of the post and holds only notes; nothing is appended to close it.
+# notes come last, so a code block or list the cut leaves open runs to the end
+# of the post and holds only notes; nothing is appended to close it.
 # What reads the whole notes runs in linear time; jq's regular expressions,
 # which slow sharply as their matches grow, see only the cut.
 #
@@ -109,27 +136,53 @@ for name in $SECRETS; do
   if ! is_set "$name"; then missing="$missing $name"; fi
 done
 
+# Sets duration to the whole seconds since this run started, or to nothing
+# outside GitHub, with no run to read, or when the run cannot be read.
+read_duration() {
+  local started
+  duration=""
+  [ -n "${GITHUB_RUN_ID:-}" ] || return 0
+  if [[ $GITHUB_RUN_ID =~ ^[0-9]+$ ]] \
+    && started=$(gh api "repos/$repo/actions/runs/$GITHUB_RUN_ID" --jq '.run_started_at' 2>/dev/null) \
+    && duration=$(jq -nr --arg started "$started" \
+      '(now - ($started | fromdateiso8601)) | floor | if . < 0 then 0 else . end' 2>/dev/null) \
+    && [[ $duration =~ ^[0-9]+$ ]]; then
+    return 0
+  fi
+  duration=""
+  warn "The run's start could not be read with gh api, so the post has no Duration line"
+}
+
 if [ -n "${FAILED_JOB:-}" ]; then
   # shellcheck source=.github/scripts/release-markers.sh
   . "$(dirname "${BASH_SOURCE[0]}")/release-markers.sh"
   message=$(git log -1 --format=%B HEAD 2>/dev/null) || fail "HEAD's message could not be read for the failure notice"
-  if [ "$(bump_marker "$(directive_lines "$message")" "none")" = none ]; then
+  # HEAD's markers as the release reads them (release-markers.sh). When its
+  # pull request cannot be looked up, the notice is posted: it may report a
+  # merge that held, but never misses a release that failed.
+  if ! read_commit "$(git rev-parse HEAD)" "$message"; then
+    warn "The pull request that merged HEAD could not be looked up with gh api, so the failure notice is posted whatever its markers say"
+  elif [ "$(bump_marker "$DIRECTIVES" "none")" = none ]; then
     echo "HEAD carries [bump:none], which releases nothing: no failure notice is posted."
     exit 0
   fi
+  if ! $dry && [ -n "$missing" ]; then
+    warn "Not set for this run:$missing; the failure notice was not posted in Langsys Logs"
+    exit 0
+  fi
+  read_duration
   payload=$(jq -nc --arg package "$PACKAGE" --arg version "${RELEASE_VERSION:-}" --arg repo "$repo" \
-    --arg run "${GITHUB_RUN_ID:-}" --arg job "$FAILED_JOB" --argjson dry "$dry" '
+    --arg run "${GITHUB_RUN_ID:-}" --arg job "$FAILED_JOB" --arg duration "$duration" --argjson dry "$dry" '
     {channel_id: (if $dry then "<MATTERMOST_BOT_CHANNEL_ID>" else $ENV.MATTERMOST_BOT_CHANNEL_ID end),
-     message: ("**\($package)\(if $version == "" then "" else " " + $version end)** release failed"
-      + "\n[Run](https://github.com/\($repo)/actions/runs/\($run | @uri)) · failed in \($job)")}
+     message: ("##### \($package) - :rotating_light: Release \(if $version == "" then "" else "v\($version) " end)failed"
+      + (if $version == "" then "" else "\n`Version` \($version)" end)
+      + "\n`Failed at` \($job)"
+      + "\n`Run` [\($run)](https://github.com/\($repo)/actions/runs/\($run | @uri))"
+      + (if $duration == "" then "" else "\n`Duration` \($duration)s" end))}
   ') || fail "The failure notice could not be built"
   if $dry; then
     echo "Dry run: nothing is posted."
     printf '%s\n' "$payload" | jq .
-    exit 0
-  fi
-  if [ -n "$missing" ]; then
-    warn "Not set for this run:$missing; the failure notice was not posted in Langsys Logs"
     exit 0
   fi
   post "$payload" "The failure notice could not be posted"
@@ -173,7 +226,9 @@ else
   done
 fi
 
-payload=$(jq -c --arg package "$PACKAGE" --arg version "$version" --arg repo "$repo" --argjson dry "$dry" '
+read_duration
+payload=$(jq -c --arg package "$PACKAGE" --arg version "$version" --arg repo "$repo" \
+  --arg duration "$duration" --argjson dry "$dry" '
   # The code points of the notes without carriage returns or trailing blanks,
   # found by scanning back from the end rather than by a regular expression.
   def notes_codes:
@@ -203,10 +258,12 @@ payload=$(jq -c --arg package "$PACKAGE" --arg version "$version" --arg repo "$r
   | ($codes[:3000] | implode | gsub(mention; "\(.at)\u200b\(.w)"; "i")
      + (if $cut then "…" else "" end)) as $notes
   | {channel_id: (if $dry then "<MATTERMOST_BOT_CHANNEL_ID>" else $ENV.MATTERMOST_BOT_CHANNEL_ID end),
-     message: ("**\($package) \($version)** released"
-      + "\n[npm](https://www.npmjs.com/package/\($package)/v/\($version))"
-      + " · [Release notes](https://github.com/\($repo)/releases/tag/\($tag | @uri))"
-      + (if $notes == "" then "" else "\n\n" + $notes end))}
+     message: ("##### \($package) - :rocket: Release v\($version) successful"
+      + "\n`Version` \($version)"
+      + (if $duration == "" then "" else "\n`Duration` \($duration)s" end)
+      + "\n`Registry` [npm](https://www.npmjs.com/package/\($package)/v/\($version))"
+      + "\n`Release notes` [GitHub](https://github.com/\($repo)/releases/tag/\($tag | @uri))"
+      + (if $notes == "" then "" else "\n\n**Changes:**\n" + $notes end))}
 ' "$release") || fail "The release announcement could not be built"
 
 if $dry; then

@@ -25,7 +25,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { MATTERMOST, MATTERMOST_CURL, REFUSE } from '../test/helpers/release-stand-ins';
+import {
+    githubWrap,
+    MATTERMOST,
+    MATTERMOST_CURL,
+    REFUSE,
+    settled,
+    startedAgo,
+} from '../test/helpers/release-stand-ins';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const SCRIPTS = join(ROOT, '.github/scripts');
@@ -99,7 +106,10 @@ case "$*" in
 esac
 `,
     // GitHub, for this repository: releases in FAKE_DIR/releases/<tag>.json as the REST API gives
-    // them. `gh release create`, with the repository, HEAD as its target, the tag as its title and
+    // them, and the pull requests it lists for a commit in FAKE_DIR/pulls/<sha>.json (none for a
+    // commit without one), or a failed read with FAKE_GH_PULLS_FAILS. `gh api …/actions/runs/<id>`
+    // reads this run (GITHUB_RUN_ID), started at FAKE_GH_RUN_STARTED, or fails with
+    // FAKE_GH_RUN_FAILS. `gh release create`, with the repository, HEAD as its target, the tag as its title and
     // the notes from a file, makes one and its tag on GitHub (recorded in FAKE_DIR/order), and
     // refuses a tag that already has one, as GitHub does; `gh release view --repo` and `gh api
     // …/releases/tags/<tag>` read one. `gh api repos/<owner>/<repo>` answers FAKE_GH_REPO, or
@@ -108,7 +118,8 @@ esac
     // does for a reader not allowed to see them when they are unset.
     gh: `#!/usr/bin/env bash
 ${REFUSE}
-printf '%s\\n' "$*" >> "$FAKE_DIR/gh.calls"
+printf '%s' "$*" | tr '\\n' ' ' >> "$FAKE_DIR/gh.calls"
+echo >> "$FAKE_DIR/gh.calls"
 releases="$FAKE_DIR/releases"
 if [ "$1 $2" = "release view" ]; then
   [ $# -eq 7 ] && [ "$4 $5 $6 $7" = "--repo ${REPOSITORY} --json tagName" ] || refuse "$@"
@@ -141,6 +152,16 @@ case "$2" in
     [ "$2" = "repos/${REPOSITORY}/releases/tags/$tag" ] || refuse "$@"
     [ -f "$releases/$tag.json" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
     jq "$filter" "$releases/$tag.json" ;;
+  repos/${REPOSITORY}/commits/*/pulls)
+    sha=\${2#repos/${REPOSITORY}/commits/}
+    sha=\${sha%/pulls}
+    [[ $sha =~ ^[0-9a-f]{40}$ ]] || refuse "$@"
+    if [ -n "\${FAKE_GH_PULLS_FAILS:-}" ]; then echo "gh: Server Error (HTTP 502)" >&2; exit 1; fi
+    if [ -f "$FAKE_DIR/pulls/$sha.json" ]; then jq -r "$filter" "$FAKE_DIR/pulls/$sha.json"; else echo '[]' | jq -r "$filter"; fi ;;
+  repos/${REPOSITORY}/actions/runs/*)
+    [ -n "\${GITHUB_RUN_ID:-}" ] && [ "$2" = "repos/${REPOSITORY}/actions/runs/$GITHUB_RUN_ID" ] || refuse "$@"
+    if [ -n "\${FAKE_GH_RUN_FAILS:-}" ]; then echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi
+    jq -n --arg started "$FAKE_GH_RUN_STARTED" '{id: 4242, status: "in_progress", run_started_at: $started}' | jq -r "$filter" ;;
   repos/${REPOSITORY}/environments/npm-publish/deployment-branch-policies)
     [ -n "\${FAKE_GH_POLICIES:-}" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
     printf '%s' "$FAKE_GH_POLICIES" | jq -r "$filter" ;;
@@ -196,6 +217,8 @@ function fresh(prefix: string): string {
 /** A repository on `main`, its commits a second apart, so the log's order is their order. */
 class Repo {
     readonly dir = fresh('repo');
+    /** The pull requests GitHub lists for each commit, by its hash. */
+    readonly pulls: Record<string, Pull[]> = {};
     private tick = 0;
 
     /** `withScript: false` leaves release-markers.sh out of the first commit, as on a repository before this rule. */
@@ -248,12 +271,52 @@ class Repo {
         this.git('merge', '-q', '--no-ff', '--cleanup=verbatim', '-F', file, branch);
     }
 
+    /**
+     * Merges `branch` as GitHub merges pull request `number` under the repository's settings: the
+     * title and number as the subject line, the description wrapped at 72 columns as the body.
+     * GitHub then lists the pull request for the merge commit and for each commit the branch
+     * brought, with the merge commit as its merge_commit_sha and its description as it reads now,
+     * `edited` once someone edited it.
+     */
+    mergePull(
+        branch: string,
+        { number, title, description, edited }: { number: number; title: string; description: string; edited?: string }
+    ): void {
+        const brought = this.git('rev-list', `HEAD..${branch}`).split('\n').filter(Boolean);
+        this.merge(branch, `${title} (#${number})\n\n${githubWrap(description)}`);
+        const pull = { number, body: edited ?? description, merge_commit_sha: this.head(), merged_at: MERGED_AT };
+        for (const sha of [this.head(), ...brought]) this.listPull(sha, pull);
+    }
+
+    /** GitHub lists `pull` for commit `sha`. */
+    listPull(sha: string, pull: Pull): void {
+        (this.pulls[sha] ??= []).push(pull);
+    }
+
     tag(name: string, ref = 'HEAD'): void {
         this.git('tag', name, ref);
     }
 
     head(): string {
         return this.git('rev-parse', 'HEAD');
+    }
+}
+
+/** A pull request as `gh api repos/<repo>/commits/<sha>/pulls` lists it, the fields the plan reads. */
+interface Pull {
+    number: number;
+    body: string | null;
+    merge_commit_sha: string | null;
+    merged_at: string | null;
+}
+
+const MERGED_AT = '2027-01-15T08:00:00Z';
+
+/** Writes the pull requests GitHub lists for `repo`'s commits into the stand-ins' world `dir`. */
+function listPulls(repo: Repo, dir: string): void {
+    mkdirSync(join(dir, 'pulls'), { recursive: true });
+    for (const [sha, pulls] of Object.entries(repo.pulls)) {
+        writeFileSync(join(dir, 'pulls', `${sha}.json`), JSON.stringify(pulls));
     }
 }
 
@@ -278,15 +341,18 @@ function plan(
         script = PLAN,
         listed = [],
         worldDir = world(listed),
+        env: extra = {},
     }: {
-        pullRequest?: { title: string; body: string | null };
+        pullRequest?: { title: string; body: string | null; number?: number };
         script?: string;
         listed?: string[];
         worldDir?: string;
+        env?: Record<string, string>;
     } = {}
 ): Plan {
     const dir = fresh('plan');
     const summaryFile = join(dir, 'summary.md');
+    listPulls(repo, worldDir);
     const env: Record<string, string> = {
         ...GIT_ENV,
         PATH: `${shimDir}:${PATH}`,
@@ -294,11 +360,16 @@ function plan(
         TMPDIR: dir,
         FAKE_DIR: worldDir,
         PACKAGE,
+        GITHUB_REPOSITORY: REPOSITORY,
         GITHUB_OUTPUT: join(dir, 'output'),
         RELEASE_SUMMARY_FILE: summaryFile,
+        ...extra,
     };
     if (pullRequest) {
-        writeFileSync(join(dir, 'event.json'), JSON.stringify({ action: 'opened', pull_request: pullRequest }));
+        writeFileSync(
+            join(dir, 'event.json'),
+            JSON.stringify({ action: 'opened', pull_request: { number: 4, ...pullRequest } })
+        );
         Object.assign(env, { DRY_RUN: 'true', GITHUB_EVENT_PATH: join(dir, 'event.json') });
     }
     const r = spawnSync('bash', [script], { cwd: repo.dir, env, encoding: 'utf8' });
@@ -326,15 +397,25 @@ function released(p: Plan): string {
     return p.outputs.release === 'true' ? p.outputs.version! : 'none';
 }
 
-/** A copy of the plan with `from` replaced by `to`, for controls. */
-function mutatedPlan(from: string, to: string): string {
-    const text = readFileSync(PLAN, 'utf8');
-    expect(text.split(from)).toHaveLength(2);
+/**
+ * A copy of the plan, beside the release-markers.sh it sources, with `from` replaced by `to` in
+ * one of them (the plan by default), for controls. It returns the copy of the plan.
+ */
+function mutatedPlan(
+    from: string,
+    to: string,
+    file: 'release-plan.sh' | 'release-markers.sh' = 'release-plan.sh'
+): string {
     const dir = fresh('mutant');
-    const file = join(dir, 'release-plan.sh');
-    writeFileSync(file, text.replace(from, to));
-    writeFileSync(join(dir, 'release-markers.sh'), readFileSync(join(SCRIPTS, 'release-markers.sh')));
-    return file;
+    for (const name of ['release-plan.sh', 'release-markers.sh']) {
+        let text = readFileSync(join(SCRIPTS, name), 'utf8');
+        if (name === file) {
+            expect(text.split(from)).toHaveLength(2);
+            text = text.replace(from, to);
+        }
+        writeFileSync(join(dir, name), text);
+    }
+    return join(dir, 'release-plan.sh');
 }
 
 describe('the version', { timeout: SLOW }, () => {
@@ -394,10 +475,7 @@ describe('the version', { timeout: SLOW }, () => {
         expect(released(plan(earlier))).toBe('1.2.4');
 
         // Control: a parser that reads a marker anywhere in a message reads the sentence as a minor bump.
-        const anywhere = mutatedPlan(
-            'head_directives=$(lines_matching "$message" "$DIRECTIVE")',
-            'head_directives=$message'
-        );
+        const anywhere = mutatedPlan('head_directives=$DIRECTIVES', 'head_directives=$(git log -1 --format=%B HEAD)');
         expect(released(plan(sentence, { script: anywhere }))).toBe('1.3.0');
     });
 
@@ -505,13 +583,7 @@ describe('the version', { timeout: SLOW }, () => {
         // A registry npm cannot read fails the run; a package npm has never heard of lists nothing.
         const unread = plan(build(''), { worldDir: world(['1.0.0']), script: PLAN, listed: [] });
         expect(released(unread)).toBe('1.0.1');
-        const dir = world(['1.0.0']);
-        const failing = spawnSync('bash', [PLAN], {
-            cwd: build('').dir,
-            encoding: 'utf8',
-            env: { ...GIT_ENV, PATH: `${shimDir}:${PATH}`, FAKE_DIR: dir, PACKAGE, FAKE_NPM_VIEW_FAILS: '1' },
-        });
-        expectNoRefusal(dir);
+        const failing = plan(build(''), { listed: ['1.0.0'], env: { FAKE_NPM_VIEW_FAILS: '1' } });
         expect(failing.status).toBe(1);
         expect(failing.stdout).toContain("::error::npm's list of the versions of langsys-js-vue could not be read.");
         expect(released(plan(build('')))).toBe('1.0.1');
@@ -897,7 +969,12 @@ function state(dir: string): RunState {
         order: lines('order'),
         npmCalls: lines('npm.calls'),
         ghCalls: lines('gh.calls'),
-        posts: lines('posts').map((l) => JSON.parse(l)),
+        // Each post's Duration line checked against a run that started 42 seconds ago, and written
+        // as exactly that.
+        posts: lines('posts').map((l) => {
+            const post = JSON.parse(l) as { channel_id: string; message: string };
+            return /\n`Duration` /.test(post.message) ? { ...post, message: settled(post.message) } : post;
+        }),
         release: (tag) => {
             const f = join(dir, 'releases', `${tag}.json`);
             return existsSync(f) ? JSON.parse(readFileSync(f, 'utf8')) : undefined;
@@ -918,21 +995,31 @@ const RUN_ID = '4242';
 function releaseRun(
     repo: Repo,
     worldDir: string,
-    { testsFail = false, publishEnv = {} }: { testsFail?: boolean; publishEnv?: Record<string, string> } = {}
+    {
+        testsFail = false,
+        publishEnv = {},
+        runEnv = {},
+    }: { testsFail?: boolean; publishEnv?: Record<string, string>; runEnv?: Record<string, string> } = {}
 ) {
+    listPulls(repo, worldDir);
+    // What every step of the run sees: Actions sets the repository and the run, which started
+    // 42 seconds ago.
     const env = {
         ...GIT_ENV,
         PATH: `${shimDir}:${PATH}`,
         HOME: worldDir,
         FAKE_DIR: worldDir,
         GITHUB_REPOSITORY: REPOSITORY,
+        GITHUB_RUN_ID: RUN_ID,
+        FAKE_GH_RUN_STARTED: startedAgo(42),
+        ...runEnv,
     };
     let p: Plan | undefined;
     let publish: ReturnType<typeof spawnSync> | undefined;
     let announce: ReturnType<typeof spawnSync> | undefined;
     let failedJob = testsFail ? 'Tests' : undefined;
     if (!testsFail) {
-        p = plan(repo, { worldDir });
+        p = plan(repo, { worldDir, env: runEnv });
         if (p.status !== 0) failedJob = 'Release';
         else if (p.outputs.release === 'true') {
             publish = spawnSync('bash', [PUBLISH], {
@@ -969,7 +1056,6 @@ function releaseRun(
                 PACKAGE,
                 FAILED_JOB: failedJob,
                 RELEASE_VERSION: p?.outputs.version ?? '',
-                GITHUB_RUN_ID: RUN_ID,
             },
         });
     }
@@ -1001,9 +1087,12 @@ describe('a release run', { timeout: SLOW }, () => {
         });
         expect(run.state.posts).toHaveLength(1);
         expect(run.state.posts[0]!.message).toBe(
-            `**${PACKAGE} 1.1.0** released\n` +
-                `[npm](https://www.npmjs.com/package/${PACKAGE}/v/1.1.0) · ` +
-                `[Release notes](https://github.com/${REPOSITORY}/releases/tag/v1.1.0)\n\n- Add A`
+            `##### ${PACKAGE} - :rocket: Release v1.1.0 successful\n` +
+                '`Version` 1.1.0\n' +
+                '`Duration` 42s\n' +
+                `\`Registry\` [npm](https://www.npmjs.com/package/${PACKAGE}/v/1.1.0)\n` +
+                `\`Release notes\` [GitHub](https://github.com/${REPOSITORY}/releases/tag/v1.1.0)\n\n` +
+                '**Changes:**\n- Add A'
         );
         expect(run.announce!.output).toBe('');
         expect(run.notice).toBeUndefined();
@@ -1065,7 +1154,8 @@ describe('a release run', { timeout: SLOW }, () => {
         expect(run.plan!.output).toContain('::error::npm lists langsys-js-vue@1.0.1, and 1.0.1 is not above it.');
         expect(run.publish).toBeUndefined();
         expect(run.state.order).toEqual([]);
-        expect(run.state.ghCalls).toEqual([]);
+        // Only the failure notice's read of the run's start.
+        expect(run.state.ghCalls).toEqual([`api repos/${REPOSITORY}/actions/runs/${RUN_ID} --jq .run_started_at`]);
         expect(run.announce).toBeUndefined();
     });
 
@@ -1127,13 +1217,22 @@ describe('a release run', { timeout: SLOW }, () => {
         const run = releaseRun(repo, world(['1.0.0']));
         expect(run.publish).toBeUndefined();
         expect(run.state.npmCalls).toEqual([]);
-        expect(run.state.ghCalls).toEqual([]);
+        // Only HEAD's pull request was looked up, since its body holds a directive line.
+        expect(run.state.ghCalls.map((c) => c.split(' ').slice(0, 2).join(' '))).toEqual([
+            `api repos/${REPOSITORY}/commits/${repo.head()}/pulls`,
+        ]);
         expect(run.state.posts).toHaveLength(0);
     });
 });
 
 describe('a run that fails', { timeout: SLOW }, () => {
-    const runPage = `[Run](https://github.com/${REPOSITORY}/actions/runs/${RUN_ID})`;
+    /** The failure notice for a run that failed at `job`, with `version` once the plan gave one. */
+    const failed = (job: string, version?: string) =>
+        `##### ${PACKAGE} - :rotating_light: Release ${version ? `v${version} ` : ''}failed\n` +
+        (version ? `\`Version\` ${version}\n` : '') +
+        `\`Failed at\` ${job}\n` +
+        `\`Run\` [${RUN_ID}](https://github.com/${REPOSITORY}/actions/runs/${RUN_ID})\n` +
+        '`Duration` 42s';
 
     it('at its tests posts one failure notice with the run’s page, [skip notification] or not', () => {
         for (const message of ['Fix A', 'Fix A\n\n[skip notification]']) {
@@ -1145,7 +1244,7 @@ describe('a run that fails', { timeout: SLOW }, () => {
             expect(run.state.posts).toEqual([
                 {
                     channel_id: MATTERMOST.MATTERMOST_BOT_CHANNEL_ID,
-                    message: `**${PACKAGE}** release failed\n${runPage} · failed in Tests`,
+                    message: failed('Tests'),
                 },
             ]);
             expect(run.state.registry).toEqual(['1.0.0']);
@@ -1159,9 +1258,7 @@ describe('a run that fails', { timeout: SLOW }, () => {
             repo.commit(message);
             const run = releaseRun(repo, world(['1.0.0']), { publishEnv: { FAKE_NPM_PUBLISH_FAILS: '1' } });
             expect(run.announce).toBeUndefined();
-            expect(run.state.posts.map((p) => p.message)).toEqual([
-                `**${PACKAGE} 1.0.1** release failed\n${runPage} · failed in Release`,
-            ]);
+            expect(run.state.posts.map((p) => p.message)).toEqual([failed('Release', '1.0.1')]);
         }
     });
 
@@ -1170,9 +1267,7 @@ describe('a run that fails', { timeout: SLOW }, () => {
         repo.tag('v1.0.0');
         repo.commit('Fix A\n\n[bump:minro]');
         const run = releaseRun(repo, world(['1.0.0']));
-        expect(run.state.posts.map((p) => p.message)).toEqual([
-            `**${PACKAGE}** release failed\n${runPage} · failed in Release`,
-        ]);
+        expect(run.state.posts.map((p) => p.message)).toEqual([failed('Release')]);
     });
 
     it('on a merge carrying [bump:none] posts nothing; a version marker beside it, or the words in a sentence, do not hold it', () => {
@@ -1218,6 +1313,257 @@ describe('a run that fails', { timeout: SLOW }, () => {
             '::warning::Not set for this run: MATTERMOST_BASE_URL MATTERMOST_BOT_TOKEN MATTERMOST_BOT_CHANNEL_ID; the failure notice was not posted in Langsys Logs\n'
         );
         expect(state(dir).posts).toHaveLength(0);
+    });
+});
+
+describe('a commit’s text, read through the pull request that merged it', { timeout: SLOW }, () => {
+    /** A sentence whose last words GitHub's wrap leaves alone on a line: the marker. */
+    const NONE_SENTENCE = 'Fix a typo. Nothing here holds this merge back; a merge that would says [bump:none]';
+    const MAJOR_SENTENCE = 'Rename an option. Nothing here breaks anything; a change that did says [bump:major]';
+
+    /** main tagged v1.0.0, and a branch of one commit merged as pull request `number`. */
+    function pulled(
+        description: string,
+        { title = 'Add A', number = 4, edited }: { title?: string; number?: number; edited?: string } = {}
+    ): Repo {
+        const repo = new Repo();
+        repo.tag('v1.0.0');
+        repo.git('checkout', '-q', '-b', 'feature');
+        repo.commit('Add A');
+        repo.git('checkout', '-q', 'main');
+        repo.mergePull('feature', { number, title, description, edited });
+        return repo;
+    }
+
+    /** Never looks a commit up: the merge commit's body is its text, as before spec 8.10.1. */
+    const bodyOnly = () => mutatedPlan('[ -n "$body_directives" ] || return 0', 'return 0', 'release-markers.sh');
+
+    it('the wrap leaves a marker in a sentence alone on a line: it counts in neither the dry run nor the merge', () => {
+        for (const sentence of [NONE_SENTENCE, MAJOR_SENTENCE]) {
+            expect(githubWrap(sentence).split('\n')[1]).toMatch(/^\[bump:(none|major)\]$/);
+        }
+        const merge = pulled(`${NONE_SENTENCE}\n`);
+        expect(released(plan(merge))).toBe('1.0.1');
+        // The dry run reads the description as it is written.
+        const dry = plan(merge, { pullRequest: { title: 'Add A', body: `${NONE_SENTENCE}\n` } });
+        expect(released(dry)).toBe('1.0.1');
+
+        // An earlier merge's text suggests no bump either.
+        const earlier = pulled(`${MAJOR_SENTENCE}\n`);
+        earlier.commit('Fix B');
+        expect(released(plan(earlier))).toBe('1.0.1');
+
+        // Control: a plan that reads the merge commit's body as is reads both as markers.
+        expect(released(plan(merge, { script: bodyOnly() }))).toBe('none');
+        expect(released(plan(earlier, { script: bodyOnly() }))).toBe('2.0.0');
+    });
+
+    it('[deploy_summary] gives the description as it was written, long lines and nested lists whole', () => {
+        const long = `${'Every catalog read now names the locale it answers for. '.repeat(4)}Nothing else changes.`;
+        const nested = '  - its nested bullet, which runs well past the seventy-two columns GitHub wraps a merge at';
+        expect(long.length).toBeGreaterThan(200);
+        const notes = `Adds A.\n\n${long}\n\n- A does this:\n${nested}\n- B does that.`;
+        const description = `${notes}\n\n[bump:minor] [deploy_summary]\n`;
+        const merge = pulled(description);
+        expect(merge.git('log', '-1', '--format=%b')).toContain('the seventy-two columns\nGitHub wraps a merge at');
+        const p = plan(merge);
+        expect(released(p)).toBe('1.1.0');
+        expect(p.summary).toBe(`${notes}\n`);
+        // Written in the browser, with CRLF line ends, the notes hold no carriage return.
+        expect(plan(pulled(description.replace(/\n/g, '\r\n'))).summary).toBe(`${notes}\n`);
+        // The dry run's summary is the same.
+        expect(plan(merge, { pullRequest: { title: 'Add A', body: description } }).summary).toBe(`${notes}\n`);
+
+        // Control: the merge commit's body gives the lines broken, and the nested bullet's tail at
+        // the margin.
+        const control = plan(merge, { script: bodyOnly() });
+        expect(released(control)).toBe('1.1.0');
+        expect(control.summary).not.toBe(`${notes}\n`);
+        expect(control.summary).toContain('\nGitHub wraps a merge at\n');
+    });
+
+    it('reads a description as it stands when the run reads it, an edit after the merge included', () => {
+        const description = 'Adds A.\n\n[bump:minor] [deploy_summary]';
+        const edited = 'Adds A and B.\n\n[bump:minor] [deploy_summary]';
+        const head = pulled(description, { edited });
+        const p = plan(head);
+        expect(released(p)).toBe('1.1.0');
+        expect(p.summary).toBe('Adds A and B.\n');
+
+        // An earlier merge's description, too: here, with its marker edited away.
+        const earlier = pulled('Adds A.\n\n[bump:minor]', { edited: 'Adds A.' });
+        earlier.commit('Fix B');
+        expect(released(plan(earlier))).toBe('1.0.1');
+        // Control: its merge commit's body still holds the marker.
+        expect(released(plan(earlier, { script: bodyOnly() }))).toBe('1.1.0');
+    });
+
+    it('a commit no pull request merged is read as its body, as is one GitHub lists for another merge', () => {
+        const direct = new Repo();
+        direct.tag('v1.0.0');
+        direct.commit('Add A\n\n[bump:minor]');
+        expect(released(plan(direct))).toBe('1.1.0');
+
+        for (const pull of [
+            // A branch's commit, listed for the pull request that merged it elsewhere.
+            { merge_commit_sha: 'f'.repeat(40), merged_at: MERGED_AT },
+            // An open pull request, which names no merge.
+            { merge_commit_sha: null, merged_at: null },
+        ]) {
+            const repo = new Repo();
+            repo.tag('v1.0.0');
+            repo.commit('Add A\n\n[bump:minor]');
+            repo.listPull(repo.head(), { number: 9, body: 'Something else.\n\n[bump:major]', ...pull });
+            expect(released(plan(repo))).toBe('1.1.0');
+        }
+    });
+
+    it('a lookup that fails fails the run, HEAD’s or an earlier commit’s, and nothing is published', () => {
+        const head = new Repo();
+        head.tag('v1.0.0');
+        head.commit('Add A\n\n[bump:minor]');
+        const run = releaseRun(head, world(['1.0.0']), { runEnv: { FAKE_GH_PULLS_FAILS: '1' } });
+        expect(run.plan!.status).toBe(1);
+        expect(run.plan!.output).toContain(
+            `::error::The pull request that merged ${head.head().slice(0, 7)} could not be looked up with gh api`
+        );
+        expect(run.publish).toBeUndefined();
+        expect(run.state.registry).toEqual(['1.0.0']);
+        expect(run.state.order).toEqual([]);
+        // The failure notice cannot read the markers either, and posts.
+        expect(run.state.posts).toHaveLength(1);
+
+        const earlier = new Repo();
+        earlier.tag('v1.0.0');
+        earlier.commit('Add A\n\n[bump:minor]');
+        const a = earlier.head();
+        earlier.commit('Fix B');
+        const p = plan(earlier, { env: { FAKE_GH_PULLS_FAILS: '1' } });
+        expect(p.status).toBe(1);
+        expect(p.output).toContain(`::error::The pull request that merged ${a.slice(0, 7)} could not be looked up`);
+    });
+
+    it('looks up only a commit whose body holds a directive line, each once', () => {
+        const repo = new Repo();
+        repo.tag('v1.0.0');
+        repo.commit('Add A\n\nWords, and a [bump:major] in a sentence.');
+        repo.commit('[skip changelog]');
+        repo.commit('Fix B');
+        // No lookup is made, so one that would fail fails nothing.
+        const dir = world(['1.0.0']);
+        expect(released(plan(repo, { worldDir: dir, env: { FAKE_GH_PULLS_FAILS: '1' } }))).toBe('1.0.1');
+        expect(state(dir).ghCalls).toEqual([]);
+
+        // A body with a directive line is looked up once, though the version and the summary both
+        // read it.
+        repo.commit('Fix C\n\n[skip changelog]');
+        repo.commit('Fix D');
+        const read = world(['1.0.0']);
+        expect(plan(repo, { worldDir: read }).summary).toBe('- Fix D\n- Fix B\n- Add A\n');
+        expect(state(read).ghCalls.map((c) => c.split(' ')[1])).toEqual([
+            `repos/${REPOSITORY}/commits/${repo.git('rev-parse', 'HEAD~1')}/pulls`,
+        ]);
+    });
+
+    it('reads the subject line as it is: a direct push of [bump:none] holds, a title of it merged does not', () => {
+        const direct = new Repo();
+        direct.tag('v1.0.0');
+        direct.commit('[bump:none]');
+        const dir = world(['1.0.0']);
+        expect(released(plan(direct, { worldDir: dir }))).toBe('none');
+        expect(state(dir).ghCalls).toEqual([]);
+
+        // GitHub writes the title as the subject with the number after it, and the dry run reads it
+        // so.
+        const merged = pulled('Fixes a typo.', { title: '[bump:none]', number: 4 });
+        expect(merged.git('log', '-1', '--format=%s')).toBe('[bump:none] (#4)');
+        expect(released(plan(merged))).toBe('1.0.1');
+        const dry = plan(merged, { pullRequest: { title: '[bump:none]', body: 'Fixes a typo.', number: 4 } });
+        expect(released(dry)).toBe('1.0.1');
+        // Control: a dry run that reads the bare title as the subject holds the release.
+        const bare = mutatedPlan('SUBJECT="${title//$CR/} (#$number)"', 'SUBJECT=${title//$CR/}');
+        expect(
+            released(plan(merged, { script: bare, pullRequest: { title: '[bump:none]', body: 'Fixes a typo.' } }))
+        ).toBe('none');
+    });
+
+    it('counts a marker line inside a fenced code block', () => {
+        const merge = pulled('Adds A.\n\n```\n[bump:minor]\n```\n');
+        expect(released(plan(merge))).toBe('1.1.0');
+        expect(
+            released(plan(merge, { pullRequest: { title: 'Add A', body: 'Adds A.\n\n```\n[bump:minor]\n```\n' } }))
+        ).toBe('1.1.0');
+    });
+
+    it('fails a dry run whose description holds a directive line over 72 characters, code points with its indentation', () => {
+        /** A directive line of `n` characters, indented, its last marker of two-byte characters. */
+        const line = (n: number) => `  [bump:minor] [deploy_summary] [ci:${'é'.repeat(n - 37)}]`;
+        expect([line(72).length, line(73).length]).toEqual([72, 73]);
+        expect(Buffer.byteLength(line(72))).toBeGreaterThan(100);
+        // GitHub's wrap keeps the one and splits the other.
+        expect(githubWrap(line(72))).toBe(line(72));
+        expect(githubWrap(line(73)).split('\n')).toHaveLength(2);
+
+        const dry = (n: number, script = PLAN) =>
+            plan(pulled('Adds A.'), { script, pullRequest: { title: 'Add A', body: `Adds A.\r\n\r\n${line(n)}\r\n` } });
+        expect(released(dry(72))).toBe('1.1.0');
+        const failed = dry(73);
+        expect(failed.status).toBe(1);
+        expect(failed.output).toContain(
+            '::error::A directive line of the description is 73 characters long, and GitHub wraps the merge commit at 72'
+        );
+        // A long line that is not a directive line is wrapped and read back whole: nothing to fail.
+        const prose = plan(pulled('Adds A.'), {
+            pullRequest: { title: 'Add A', body: `Adds A. ${'word '.repeat(40)}` },
+        });
+        expect(released(prose)).toBe('1.0.1');
+
+        // Control: counted in bytes, as bash counts outside a UTF-8 locale, the 72 fails.
+        const bytes = mutatedPlan(
+            `length=$(jq -n --arg line "$line" '$line | length') || fail "A directive line of the description could not be measured"`,
+            'length=${#line}'
+        );
+        expect(released(dry(72, bytes))).toBe('failed');
+    });
+});
+
+describe('a run of a tagged HEAD below what npm lists', { timeout: SLOW }, () => {
+    it('fails before its publish: a re-run never publishes below the highest version npm lists', () => {
+        const repo = new Repo();
+        repo.tag('v1.0.0');
+        repo.commit('Fix A');
+        repo.tag('v1.0.1');
+        const run = releaseRun(repo, world(['1.0.0', '1.1.0']));
+        expect(run.plan!.status).toBe(1);
+        expect(run.plan!.output).toContain(
+            '::error::v1.0.1 is on HEAD, and npm lacks 1.0.1 but lists langsys-js-vue@1.1.0, above it: a re-run never publishes below the highest version npm lists.'
+        );
+        expect(run.publish).toBeUndefined();
+        expect(run.state.registry).toEqual(['1.0.0', '1.1.0']);
+        expect(run.state.order).toEqual([]);
+
+        // Control: with nothing above it on npm, the same HEAD is published.
+        expect(releaseRun(repo, world(['1.0.0'])).state.registry).toEqual(['1.0.0', '1.0.1']);
+        // And when npm lists it, the re-run publishes nothing whatever npm lists above it.
+        const listed = releaseRun(repo, world(['1.0.0', '1.0.1', '1.1.0']));
+        expect(listed.plan!.status).toBe(0);
+        expect(listed.publish!.output).toContain('npm already lists langsys-js-vue@1.0.1: nothing is published again.');
+    });
+});
+
+describe('a post’s Duration line', { timeout: SLOW }, () => {
+    it('is left out, with a warning, when the run’s start cannot be read; the post still goes out', () => {
+        const repo = new Repo();
+        repo.tag('v1.0.0');
+        repo.commit('Fix A');
+        const run = releaseRun(repo, world(['1.0.0']), { runEnv: { FAKE_GH_RUN_FAILS: '1' } });
+        expect(run.announce!.status).toBe(0);
+        expect(run.announce!.output).toContain(
+            "::warning::The run's start could not be read with gh api, so the post has no Duration line"
+        );
+        expect(run.state.posts).toHaveLength(1);
+        expect(run.state.posts[0]!.message).not.toContain('`Duration`');
+        expect(run.state.posts[0]!.message).toContain('\n`Release notes` [GitHub](');
     });
 });
 
@@ -1356,6 +1702,82 @@ describe('the workflows', { timeout: SLOW }, () => {
         return env;
     }
 
+    const LEVEL: Record<string, number> = { none: 0, read: 1, write: 2 };
+
+    /**
+     * What the `permissions:` key at `indent` in `text` sets, scope → level, `*` for every scope
+     * (`read-all`, `write-all`, `{}`); undefined when there is none, so the job inherits.
+     */
+    function permissions(text: string, indent: string): Record<string, string> | undefined {
+        const m = text.match(
+            new RegExp(`(?:^|\\n)${indent}permissions:([^\\n]*)\\n((?:${indent}  [a-z-]+: [a-z-]+\\n)*)`)
+        );
+        if (!m) return undefined;
+        const scalar = m[1]!.trim();
+        if (scalar) return { '*': scalar === '{}' ? 'none' : scalar.replace(/-all$/, '') };
+        return Object.fromEntries(
+            m[2]!
+                .trim()
+                .split('\n')
+                .map((l) => l.trim().split(': ') as [string, string])
+        );
+    }
+
+    /** A workflow's jobs, name → text, without the comment lines between them. */
+    function jobs(text: string): Record<string, string> {
+        const parts = text.slice(text.indexOf('\njobs:\n') + '\njobs:\n'.length).split(/\n(?= {2}[a-z#-])/);
+        return Object.fromEntries(
+            parts.filter((p) => /^ {2}[a-z-]+:\n/.test(p)).map((p) => [p.match(/^ {2}([a-z-]+):/)![1]!, `${p}\n`])
+        );
+    }
+
+    /**
+     * Every permission a job of a workflow `caller` calls asks for, its own or its workflow's,
+     * beyond what the calling job grants, its own or the caller's: GitHub refuses such a run at its
+     * start.
+     */
+    function ungranted(caller: string, read: (file: string) => string): string[] {
+        const top = (text: string) => permissions(text.slice(0, text.indexOf('\njobs:\n') + 1), '');
+        const missing: string[] = [];
+        for (const [name, job] of Object.entries(jobs(caller))) {
+            const file = job.match(/\n {4}uses: \.\/\.github\/workflows\/(\S+)\n/)?.[1];
+            if (!file) continue;
+            const granted = permissions(job, '    ') ?? top(caller) ?? {};
+            const called = read(file);
+            for (const [calledName, calledJob] of Object.entries(jobs(called))) {
+                const asked = permissions(calledJob, '    ') ?? top(called) ?? {};
+                for (const [scope, level] of Object.entries(asked)) {
+                    const have = granted[scope] ?? granted['*'] ?? 'none';
+                    if (LEVEL[level]! > LEVEL[have]!)
+                        missing.push(`${name} calls ${file}: ${calledName} asks ${scope}: ${level}`);
+                }
+            }
+        }
+        return missing;
+    }
+
+    it('every permission a job of a called workflow asks for is granted by the job that calls it', () => {
+        expect(Object.keys(jobs(publish))).toEqual(['dry-run', 'ci', 'release', 'release-failed']);
+        expect(permissions(publish.slice(0, publish.indexOf('\njobs:\n') + 1), '')).toEqual({ contents: 'read' });
+        expect(ungranted(publish, workflow)).toEqual([]);
+
+        // Control: a test job that asks for actions: read, which the ci job does not grant, as a
+        // job of its own or for the whole workflow; granted by the ci job, it passes.
+        const asks = workflow('ci.yml').replace(
+            '    runs-on: ubuntu-latest\n',
+            '    runs-on: ubuntu-latest\n    permissions:\n      contents: read\n      actions: read\n'
+        );
+        const asksAll = workflow('ci.yml').replace('\njobs:\n', '\npermissions: read-all\n\njobs:\n');
+        const read = (text: string) => (file: string) => (file === 'ci.yml' ? text : workflow(file));
+        expect(ungranted(publish, read(asks))).toEqual(['ci calls ci.yml: check asks actions: read']);
+        expect(ungranted(publish, read(asksAll))).toEqual(['ci calls ci.yml: check asks *: read']);
+        const grants = publish.replace(
+            '    uses: ./.github/workflows/ci.yml\n',
+            '    permissions:\n      contents: read\n      actions: read\n    uses: ./.github/workflows/ci.yml\n'
+        );
+        expect(ungranted(grants, read(asks))).toEqual([]);
+    });
+
     it('releases on every push to main and dry-runs every pull request, its description edits included', () => {
         expect(block(publish, 'on')).toBe(
             'on:\n  push:\n    branches: [main]\n  pull_request:\n    types: [opened, synchronize, reopened, edited]\n'
@@ -1370,6 +1792,11 @@ describe('the workflows', { timeout: SLOW }, () => {
         const release = block(publish, 'release', '  ');
         expect(release).toContain("\n    if: github.event_name == 'push'\n    needs: ci\n");
         expect(block(workflow('ci.yml'), 'on')).toBe('on:\n  pull_request:\n  workflow_call:\n');
+        // A called workflow holds no more than its caller grants, and GitHub refuses the whole run
+        // at its start when one of its jobs asks for more: nothing would release and no failure
+        // notice would post. The tests ask for nothing, and the ci job grants the workflow's own.
+        expect(workflow('ci.yml')).not.toMatch(/^ *permissions:/m);
+        expect(ci).not.toMatch(/^ *permissions:/m);
     });
 
     it('push runs queue as a whole, tests included, every run waiting its turn; a pull request never waits', () => {
@@ -1384,7 +1811,11 @@ describe('the workflows', { timeout: SLOW }, () => {
     it('the release job: the plan, then the publish, tag and release, then the announcement', () => {
         const release = block(publish, 'release', '  ');
         expect(release).toContain('\n    environment: npm-publish\n');
-        expect(release).toContain('\n    permissions:\n      contents: write\n      id-token: write\n');
+        // The plan reads a merge through its pull request, and the announcement reads the run's
+        // start for its Duration line.
+        expect(release).toContain(
+            '\n    permissions:\n      contents: write\n      id-token: write\n      pull-requests: read\n      actions: read\n    outputs:'
+        );
         // The failure notice reads the version; no job or step output carries the summary.
         expect(release).toContain('\n    outputs:\n      version: ${{ steps.plan.outputs.version }}\n    steps:\n');
         expect(publish).not.toMatch(/outputs\.summary|summary:/);
@@ -1415,7 +1846,11 @@ describe('the workflows', { timeout: SLOW }, () => {
             RELEASE_SUMMARY_FILE: '${{ runner.temp }}/release-summary.md',
             GH_TOKEN: '${{ github.token }}',
         });
-        expect(stepEnv(s[1]!)).toEqual({ PACKAGE, RELEASE_SUMMARY_FILE: '${{ runner.temp }}/release-summary.md' });
+        expect(stepEnv(s[1]!)).toEqual({
+            PACKAGE,
+            RELEASE_SUMMARY_FILE: '${{ runner.temp }}/release-summary.md',
+            GH_TOKEN: '${{ github.token }}',
+        });
         const script = readFileSync(PUBLISH, 'utf8');
         for (const name of Object.keys(env).filter((n) => !n.startsWith('GH_'))) {
             expect(script, `release-publish.sh reads ${name}`).toMatch(new RegExp(`\\b${name}\\b`));
@@ -1427,6 +1862,10 @@ describe('the workflows', { timeout: SLOW }, () => {
     it('a run that failed, from its tests to its release, posts the failure notice from a job of its own', () => {
         const notice = block(publish, 'release-failed', '  ');
         expect(notice).toContain("\n    if: github.event_name == 'push' && failure()\n    needs: [ci, release]\n");
+        // It reads HEAD's pull request, for [bump:none], and the run's start, for its Duration line.
+        expect(notice).toContain(
+            '\n    permissions:\n      contents: read\n      pull-requests: read\n      actions: read\n    steps:'
+        );
         const s = steps(notice);
         expect(s[0]).toBe('      - uses: actions/checkout@v5');
         expect(s).toHaveLength(2);
@@ -1439,6 +1878,7 @@ describe('the workflows', { timeout: SLOW }, () => {
             PACKAGE,
             FAILED_JOB: "${{ needs.ci.result == 'failure' && 'Tests' || 'Release' }}",
             RELEASE_VERSION: '${{ needs.release.outputs.version }}',
+            GH_TOKEN: '${{ github.token }}',
             MATTERMOST_BASE_URL: '${{ secrets.MATTERMOST_BASE_URL }}',
             MATTERMOST_BOT_TOKEN: '${{ secrets.MATTERMOST_BOT_TOKEN }}',
             MATTERMOST_BOT_CHANNEL_ID: '${{ secrets.MATTERMOST_BOT_CHANNEL_ID }}',
@@ -1453,14 +1893,15 @@ describe('the workflows', { timeout: SLOW }, () => {
     it('the dry run reads the whole history on pull requests, with no more than read access', () => {
         const dryRun = block(publish, 'dry-run', '  ');
         expect(dryRun).toContain("\n    if: github.event_name == 'pull_request'\n");
-        expect(dryRun).not.toContain('permissions:');
+        // It reads the branch's commits through their pull requests.
+        expect(dryRun).toContain('\n    permissions:\n      contents: read\n      pull-requests: read\n    steps:');
         expect(dryRun).not.toContain('secrets.');
         expect(block(publish, 'permissions')).toBe('permissions:\n  contents: read\n');
         const s = steps(dryRun);
         expect(s).toHaveLength(2);
         expect(s[0]).toBe('      - uses: actions/checkout@v5\n        with:\n          fetch-depth: 0');
         expect(s[1]).toMatch(/\n {8}run: bash \.github\/scripts\/release-plan\.sh$/);
-        expect(stepEnv(s[1]!)).toEqual({ PACKAGE, DRY_RUN: "'true'" });
+        expect(stepEnv(s[1]!)).toEqual({ PACKAGE, DRY_RUN: "'true'", GH_TOKEN: '${{ github.token }}' });
     });
 
     it('no other workflow publishes, or runs on a release or a tag push, and none runs by hand but a dry run', () => {
@@ -1492,12 +1933,21 @@ describe('the workflows', { timeout: SLOW }, () => {
 // with near misses, each of which it refuses and records.
 describe('the stand-ins refuse every request but the right one', { timeout: SLOW }, () => {
     const SHA = 'a'.repeat(40);
+    const RUN_STARTED = '2027-01-15T08:00:00Z';
 
-    /** A call in a world whose registry lists 1.0.0 and whose repository has v1.0.0's release. */
+    /**
+     * A call in a world whose registry lists 1.0.0, whose repository has v1.0.0's release and pull
+     * request #4, merged as commit SHA, and whose run 4242 started at RUN_STARTED.
+     */
     function call(tool: string, args: string[], { name = PACKAGE, version = '1.0.1' } = {}) {
         const dir = world(['1.0.0'], { 'v1.0.0': 'old' });
         writeFileSync(join(dir, 'package.json'), JSON.stringify({ name, version }));
         writeFileSync(join(dir, 'notes.md'), 'new');
+        mkdirSync(join(dir, 'pulls'));
+        writeFileSync(
+            join(dir, 'pulls', `${SHA}.json`),
+            JSON.stringify([{ number: 4, body: 'Adds A.', merge_commit_sha: SHA, merged_at: MERGED_AT }])
+        );
         const r = spawnSync(join(shimDir, tool), args, {
             cwd: dir,
             encoding: 'utf8',
@@ -1508,6 +1958,8 @@ describe('the stand-ins refuse every request but the right one', { timeout: SLOW
                 FAKE_GH_ENVIRONMENT: '{"deployment_branch_policy": null}',
                 FAKE_GH_POLICIES: '{"branch_policies": []}',
                 FAKE_GH_BRANCH: '{"protected": true}',
+                GITHUB_RUN_ID: RUN_ID,
+                FAKE_GH_RUN_STARTED: RUN_STARTED,
             },
         });
         const read = (f: string) => (existsSync(join(dir, f)) ? readFileSync(join(dir, f), 'utf8') : '');
@@ -1670,6 +2122,37 @@ describe('the stand-ins refuse every request but the right one', { timeout: SLOW
             ['api', `repos/${REPOSITORY}/branches/main`, '--jq', '.protected', '-X', 'PUT'],
             ['api', `repos/${REPOSITORY}`],
             ['api', '--method', 'PATCH', `repos/${REPOSITORY}`, '-F', 'allow_squash_merge=true'],
+        ]) {
+            expect(call('gh', args), args.join(' ')).toMatchObject({ status: 1, stdout: '', refused: 1 });
+        }
+    });
+
+    it('GitHub answers the pull requests it lists for a commit and this run’s start, and refuses near misses', () => {
+        const pulls = `repos/${REPOSITORY}/commits/${SHA}/pulls`;
+        expect(call('gh', ['api', pulls, '--jq', '.[0].number'])).toMatchObject({
+            status: 0,
+            stdout: '4\n',
+            refused: 0,
+        });
+        // A commit GitHub lists no pull request for.
+        expect(
+            call('gh', ['api', `repos/${REPOSITORY}/commits/${'b'.repeat(40)}/pulls`, '--jq', 'length'])
+        ).toMatchObject({ status: 0, stdout: '0\n', refused: 0 });
+        const run = `repos/${REPOSITORY}/actions/runs/${RUN_ID}`;
+        expect(call('gh', ['api', run, '--jq', '.run_started_at'])).toMatchObject({
+            status: 0,
+            stdout: `${RUN_STARTED}\n`,
+            refused: 0,
+        });
+        for (const args of [
+            ['api', `repos/langsys/langsys-js-react/commits/${SHA}/pulls`, '--jq', '.'],
+            ['api', `repos/${REPOSITORY}/commits/main/pulls`, '--jq', '.'],
+            ['api', `repos/${REPOSITORY}/commits/${SHA}`, '--jq', '.'],
+            ['api', `${pulls}?per_page=100`, '--jq', '.'],
+            ['api', pulls],
+            ['api', `repos/${REPOSITORY}/actions/runs/4243`, '--jq', '.run_started_at'],
+            ['api', `repos/${REPOSITORY}/actions/runs`, '--jq', '.'],
+            ['api', run, '--jq', '.run_started_at', '-X', 'DELETE'],
         ]) {
             expect(call('gh', args), args.join(' ')).toMatchObject({ status: 1, stdout: '', refused: 1 });
         }

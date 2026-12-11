@@ -4,7 +4,9 @@ Every merge to `main` is a release. `.github/workflows/publish.yml` runs on each
 
 ## Choosing the version: markers on the pull request
 
-The markers are the Langsys API's, read the same way. Put them on the last line of the pull request's description, on a line of their own (`[bump:minor] [deploy_summary]`). A marker named inside a sentence is not read.
+The markers are the Langsys API's, read the same way. Put them on the last line of the pull request's description, on a line of their own (`[bump:minor] [deploy_summary]`). A marker named inside a sentence is not read, and neither is a title made only of markers, since the merge's subject is the title followed by ` (#<number>)`.
+
+A marker line is at most 72 characters, or the dry run fails. GitHub writes the description into the merge commit wrapped at 72 characters, so the release reads the merge through its pull request: the description as it stands when the run reads it, never the wrapped copy. A marker line of 72 characters or fewer reaches the merge commit whole, and the release looks up only a merge whose commit holds one.
 
 | Marker                                         | What the merge releases                                                                                                             |
 | ---------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
@@ -40,9 +42,9 @@ To ship several changes together, merge each with `[bump:none]`, then release th
 1. **Tests.** It calls `.github/workflows/ci.yml` (typecheck and the unit suite) and stops if they fail. On its own, `ci.yml` runs only for pull requests.
 2. **Version and notes.** `.github/scripts/release-plan.sh` reads the markers, checks the version against the tags and against what npm lists, and writes the release notes.
 3. **Publish, tag and release.** `.github/scripts/release-publish.sh` writes the version into `package.json` for the publish only and runs `npm publish --provenance`. Then `gh release create` tags the merge and makes the GitHub release with the notes. The publish comes first, so a publish that fails leaves the version free and pushes no tag.
-4. **Announcement.** `.github/scripts/announce-release.sh` waits up to five minutes for npm to list the version, then posts it to Langsys Logs. A failed post is a warning and never fails the release.
+4. **Announcement.** `.github/scripts/announce-release.sh` waits up to five minutes for npm to list the version, then posts it to Langsys Logs in the layout of the Langsys API's deploy notices: `##### langsys-js-vue - :rocket: Release vX.Y.Z successful`, the version, how long the run took, the npm and GitHub release links, then the release notes under `**Changes:**`. A failed post is a warning and never fails the release.
 
-If the tests or the release fail, a job of its own posts `**langsys-js-vue** release failed` (with the version once the run has one) and a link to the run, whatever `[skip notification]` says. A merge carrying `[bump:none]` posts none.
+If the tests or the release fail, a job of its own posts `##### langsys-js-vue - :rotating_light: Release vX.Y.Z failed` (`Release failed` before the run has a version), with the job that failed, a link to the run and how long it took, whatever `[skip notification]` says. A merge carrying `[bump:none]` posts none.
 
 Release runs wait in one queue and run one at a time, tests included, in the order they started waiting, so merges are released in the order they reached `main`, each by its own run with its own markers. When a run finds that a later merge's release already holds its changes (a re-run of an old run), it releases nothing and succeeds.
 

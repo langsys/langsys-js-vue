@@ -25,7 +25,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { MATTERMOST, MATTERMOST_CURL, REFUSE } from '../test/helpers/release-stand-ins';
+import {
+    githubWrap,
+    MATTERMOST,
+    MATTERMOST_CURL,
+    REFUSE,
+    settled,
+    startedAgo,
+} from '../test/helpers/release-stand-ins';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const SCRIPT = join(ROOT, '.github/scripts/announce-release.sh');
@@ -51,16 +58,35 @@ if [ -n "\${FAKE_NPM_SLEEP:-}" ]; then sleep "$FAKE_NPM_SLEEP"; fi
 if [ "$n" -le "\${FAKE_NPM_MISSES:-0}" ]; then echo "npm error 404 No match found" >&2; exit 1; fi
 echo "$FAKE_NPM_VERSION"
 `,
-    // GitHub, answering only `gh api repos/<owner>/<repo>/releases/<FAKE_GH_RELEASE_REF> --jq <filter>`,
-    // the release the run reads (`tags/<tag>` or `latest`), by applying the filter to
-    // FAKE_GH_RELEASE, a release as the REST API gives it. FAKE_GH_STATUS=404 is a tag with no
-    // release; any other value is a failed read.
+    // GitHub, answering only `gh api <path> --jq <filter>` for three paths of this repository, by
+    // applying the filter as gh does:
+    // - `releases/<FAKE_GH_RELEASE_REF>`, the release the run reads (`tags/<tag>` or `latest`):
+    //   FAKE_GH_RELEASE, a release as the REST API gives it, recorded in gh.args. FAKE_GH_STATUS=404
+    //   is a tag with no release; any other value is a failed read;
+    // - `actions/runs/<GITHUB_RUN_ID>`, this run: started at FAKE_GH_RUN_STARTED, or a failed read
+    //   with FAKE_GH_RUN_STATUS;
+    // - `commits/<FAKE_GH_HEAD>/pulls`, the pull requests GitHub lists for HEAD: FAKE_DIR/pulls.json,
+    //   or none, or a failed read with FAKE_GH_PULLS_STATUS.
     gh: `#!/usr/bin/env bash
 ${REFUSE}
-printf '%s\\n' "$@" > "$FAKE_DIR/gh.args"
-[ $# -eq 4 ] && [ "$1" = api ] && [ "$2" = "repos/${REPOSITORY}/releases/\${FAKE_GH_RELEASE_REF:-}" ] && [ "$3" = --jq ] || refuse "$@"
-if [ -n "\${FAKE_GH_STATUS:-}" ]; then echo "gh: Not Found (HTTP $FAKE_GH_STATUS)" >&2; exit 1; fi
-jq "$4" "$FAKE_GH_RELEASE"
+printf '%s %s\\n' "$1" "$2" >> "$FAKE_DIR/gh.calls"
+[ $# -eq 4 ] && [ "$1" = api ] && [ "$3" = --jq ] || refuse "$@"
+case "$2" in
+  "repos/${REPOSITORY}/releases/\${FAKE_GH_RELEASE_REF:-}")
+    [ -n "\${FAKE_GH_RELEASE_REF:-}" ] || refuse "$@"
+    printf '%s\\n' "$@" > "$FAKE_DIR/gh.args"
+    if [ -n "\${FAKE_GH_STATUS:-}" ]; then echo "gh: Not Found (HTTP $FAKE_GH_STATUS)" >&2; exit 1; fi
+    jq "$4" "$FAKE_GH_RELEASE" ;;
+  "repos/${REPOSITORY}/actions/runs/\${GITHUB_RUN_ID:-}")
+    [ -n "\${GITHUB_RUN_ID:-}" ] || refuse "$@"
+    if [ -n "\${FAKE_GH_RUN_STATUS:-}" ]; then echo "gh: HTTP $FAKE_GH_RUN_STATUS" >&2; exit 1; fi
+    jq -n --arg started "$FAKE_GH_RUN_STARTED" '{id: 4242, run_started_at: $started}' | jq -r "$4" ;;
+  "repos/${REPOSITORY}/commits/\${FAKE_GH_HEAD:-}/pulls")
+    [ -n "\${FAKE_GH_HEAD:-}" ] || refuse "$@"
+    if [ -n "\${FAKE_GH_PULLS_STATUS:-}" ]; then echo "gh: HTTP $FAKE_GH_PULLS_STATUS" >&2; exit 1; fi
+    if [ -f "$FAKE_DIR/pulls.json" ]; then jq -r "$4" "$FAKE_DIR/pulls.json"; else echo '[]' | jq -r "$4"; fi ;;
+  *) refuse "$@" ;;
+esac
 `,
 };
 
@@ -98,6 +124,7 @@ interface Run {
     curlCalls: number;
     npmCalls: string[];
     ghArgs: string[] | undefined;
+    ghCalls: string[];
     /** The requests a stand-in refused as not the right one. */
     refused: string[];
     seconds: number;
@@ -136,6 +163,7 @@ function announce(
         PACKAGE,
         NPM_WAIT_SECONDS: '0',
         NPM_POLL_SECONDS: '0.2',
+        FAKE_GH_RUN_STARTED: startedAgo(42),
         ...(dryRun ? { DRY_RUN: 'true', ...SET } : MATTERMOST),
     };
     const object = {
@@ -169,13 +197,17 @@ function announce(
         curlCalls: (read('curl.calls') ?? '').split('\n').filter(Boolean).length,
         npmCalls: (read('npm.calls') ?? '').split('\n').filter(Boolean),
         ghArgs: read('gh.args')?.split('\n').filter(Boolean),
+        ghCalls: (read('gh.calls') ?? '').split('\n').filter(Boolean),
         refused: expectNoRefusal(read('refused'), refusedOnPurpose),
         seconds,
     };
 }
 
-/** The message REL-1 specifies for notes with no code fence and no @, built independently. */
-function expected(version: string, notes: string): string {
+/**
+ * The message REL-1 specifies for notes with no code fence and no @, built independently, with a
+ * Duration line when the run's start is read.
+ */
+function expected(version: string, notes: string, duration?: number): string {
     let n = notes.replace(/\r/g, '');
     // Trailing blanks by a scan back from the end: /\s+$/ backtracks quadratically on long runs.
     let end = n.length;
@@ -184,10 +216,12 @@ function expected(version: string, notes: string): string {
     const points = Array.from(n);
     if (points.length > 3000) n = points.slice(0, 3000).join('') + '…';
     return (
-        `**${PACKAGE} ${version}** released` +
-        `\n[npm](https://www.npmjs.com/package/${PACKAGE}/v/${version})` +
-        ` · [Release notes](https://github.com/${REPOSITORY}/releases/tag/v${version})` +
-        (n ? `\n\n${n}` : '')
+        `##### ${PACKAGE} - :rocket: Release v${version} successful` +
+        `\n\`Version\` ${version}` +
+        (duration === undefined ? '' : `\n\`Duration\` ${duration}s`) +
+        `\n\`Registry\` [npm](https://www.npmjs.com/package/${PACKAGE}/v/${version})` +
+        `\n\`Release notes\` [GitHub](https://github.com/${REPOSITORY}/releases/tag/v${version})` +
+        (n ? `\n\n**Changes:**\n${n}` : '')
     );
 }
 
@@ -206,14 +240,14 @@ const renderCommonMark = (markdown: string) =>
 function linksRender(message: string): { marked: boolean; commonmark: boolean } {
     const links = (html: string) =>
         html.includes(`<a href="https://www.npmjs.com/package/${PACKAGE}/v/0.3.1">npm</a>`) &&
-        html.includes(`<a href="https://github.com/${REPOSITORY}/releases/tag/v0.3.1">Release notes</a>`);
+        html.includes(`<a href="https://github.com/${REPOSITORY}/releases/tag/v0.3.1">GitHub</a>`);
     return { marked: links(renderMarked(message)), commonmark: links(renderCommonMark(message)) };
 }
 
-/** The notes as posted: everything after the blank line below the links. */
+/** The notes as posted: everything after the `**Changes:**` line below the facts. */
 function postedNotes(text: string): string {
-    const blank = text.indexOf('\n\n');
-    return blank === -1 ? '' : text.slice(blank + 2);
+    const changes = text.indexOf('\n\n**Changes:**\n');
+    return changes === -1 ? '' : text.slice(changes + '\n\n**Changes:**\n'.length);
 }
 
 /** Notes with every hazard REL-1 names, over 128 KiB, and four-byte characters at the cut. */
@@ -304,24 +338,54 @@ describe('a release is announced once npm lists it', () => {
         expect(postedNotes(astral.posted!.message)).toBe(`${'😀'.repeat(3000)}…`);
     });
 
-    it('ends the post at the links for empty notes, missing notes or notes of blank lines', () => {
+    it('ends the post at its last fact for empty notes, missing notes or notes of blank lines', () => {
         for (const notes of ['', null, '\r\n  \n\n']) {
             const run = announce({ tag: 'v0.3.1', notes });
             expect(run.posted!.message).toBe(expected('0.3.1', ''));
-            expect(run.posted!.message).toMatch(
-                /^\*\*langsys-js-vue 0\.3\.1\*\* released\n\[npm\]\([^)\n]*\) · \[Release notes\]\([^)\n]*\)$/
-            );
+            expect(run.posted!.message).toMatch(/\n`Release notes` \[GitHub\]\([^)\n]*\)$/);
+            expect(run.posted!.message).not.toContain('**Changes:**');
+            const timed = announce({ tag: 'v0.3.1', notes }, { GITHUB_RUN_ID: '4242' });
+            expect(settled(timed.posted!.message)).toBe(expected('0.3.1', '', 42));
+            expect(timed.posted!.message).toMatch(/\n`Release notes` \[GitHub\]\([^)\n]*\)$/);
         }
     });
 
-    it('puts the links on the line under the title, the release linked by its repository and tag', () => {
-        const run = announce({ tag: 'v0.3.1', notes: 'n' });
-        expect(run.posted!.message.split('\n')).toEqual([
-            `**${PACKAGE} 0.3.1** released`,
-            `[npm](https://www.npmjs.com/package/${PACKAGE}/v/0.3.1) · [Release notes](https://github.com/${REPOSITORY}/releases/tag/v0.3.1)`,
+    it('lays the post out as the API’s deploy notice: the heading, the facts, then the changes', () => {
+        const run = announce({ tag: 'v0.3.1', notes: 'n' }, { GITHUB_RUN_ID: '4242' });
+        expect(settled(run.posted!.message).split('\n')).toEqual([
+            `##### ${PACKAGE} - :rocket: Release v0.3.1 successful`,
+            '`Version` 0.3.1',
+            '`Duration` 42s',
+            `\`Registry\` [npm](https://www.npmjs.com/package/${PACKAGE}/v/0.3.1)`,
+            `\`Release notes\` [GitHub](https://github.com/${REPOSITORY}/releases/tag/v0.3.1)`,
             '',
+            '**Changes:**',
             'n',
         ]);
+        expect(run.output).toBe('');
+    });
+
+    it('gives the whole seconds since the run started, read from the run, as the Duration line', () => {
+        for (const seconds of [42, 3725]) {
+            const run = announce(
+                { tag: 'v0.3.1', notes: 'n' },
+                { GITHUB_RUN_ID: '4242', FAKE_GH_RUN_STARTED: startedAgo(seconds) }
+            );
+            expect(settled(run.posted!.message, seconds)).toBe(expected('0.3.1', 'n', seconds));
+            expect(run.ghCalls).toEqual([
+                `api repos/${REPOSITORY}/releases/tags/v0.3.1`,
+                `api repos/${REPOSITORY}/actions/runs/4242`,
+            ]);
+        }
+    });
+
+    it('leaves the Duration line out, with a warning, when the run’s start cannot be read', () => {
+        const run = announce({ tag: 'v0.3.1', notes: 'n' }, { GITHUB_RUN_ID: '4242', FAKE_GH_RUN_STATUS: '403' });
+        expect(run.status).toBe(0);
+        expect(run.posted!.message).toBe(expected('0.3.1', 'n'));
+        expect(run.output).toBe(
+            "::warning::The run's start could not be read with gh api, so the post has no Duration line\n"
+        );
     });
 
     it('leaves the links above whatever the cut leaves open, so both Mattermost renderers show them', () => {
@@ -349,8 +413,9 @@ describe('a release is announced once npm lists it', () => {
         // end of a post as plain text, so only CommonMark can fail it; inside a list item, links at
         // the margin after a blank line end the item and its fence, so those cases cannot fail it.
         for (const [name, notes] of [cases[0]!, cases[4]!]) {
-            const [title, links, , ...rest] = announce({ tag: 'v0.3.1', notes }).posted!.message.split('\n');
-            const below = [title, ...rest, '', links].join('\n');
+            const lines = announce({ tag: 'v0.3.1', notes }).posted!.message.split('\n');
+            const blank = lines.indexOf('');
+            const below = [lines[0], ...lines.slice(blank + 1), '', ...lines.slice(1, blank)].join('\n');
             expect(linksRender(below), name).toEqual({ marked: true, commonmark: false });
         }
     });
@@ -509,10 +574,19 @@ describe('an announcement never fails a release', () => {
 });
 
 describe('a failed release posts a failure notice', () => {
-    const RUN = `[Run](https://github.com/${REPOSITORY}/actions/runs/4242)`;
+    const RUN = `\`Run\` [4242](https://github.com/${REPOSITORY}/actions/runs/4242)`;
+    const HEADING = `##### ${PACKAGE} - :rotating_light: Release`;
 
-    /** The failure-notice job's step, in a checkout whose HEAD's message is `message`. */
-    function notice(message: string, env: Record<string, string> = {}, dryRun = false) {
+    /**
+     * The failure-notice job's step, in a checkout whose HEAD's message is `message`. With `pull`,
+     * GitHub lists HEAD as that pull request's merge commit.
+     */
+    function notice(
+        message: string,
+        env: Record<string, string> = {},
+        dryRun = false,
+        pull?: { number: number; body: string }
+    ) {
         const dir = join(runs, String(runCount++));
         mkdirSync(dir);
         const git = (...args: string[]) =>
@@ -532,6 +606,11 @@ describe('a failed release posts a failure notice', () => {
         git('init', '-q', '-b', 'main');
         writeFileSync(join(dir, 'message'), message);
         git('commit', '-q', '--allow-empty', '--cleanup=verbatim', '-F', 'message');
+        const head = git('rev-parse', 'HEAD').stdout.trim();
+        if (pull) {
+            const merged = { ...pull, merge_commit_sha: head, merged_at: '2026-12-11T17:22:20Z' };
+            writeFileSync(join(dir, 'pulls.json'), JSON.stringify([merged]));
+        }
         const r = spawnSync('bash', [SCRIPT], {
             cwd: dir,
             encoding: 'utf8',
@@ -540,6 +619,8 @@ describe('a failed release posts a failure notice', () => {
                 HOME: dir,
                 TMPDIR: dir,
                 FAKE_DIR: dir,
+                FAKE_GH_HEAD: head,
+                FAKE_GH_RUN_STARTED: startedAgo(42),
                 GITHUB_REPOSITORY: REPOSITORY,
                 GITHUB_RUN_ID: '4242',
                 PACKAGE,
@@ -554,31 +635,46 @@ describe('a failed release posts a failure notice', () => {
             status: r.status,
             stdout: r.stdout,
             output: `${r.stdout}${r.stderr}`,
+            head,
             posted: posted === undefined ? undefined : JSON.parse(posted),
             curlArgs: (read('curl.args') ?? '').split('\n'),
             curlCalls: (read('curl.calls') ?? '').split('\n').filter(Boolean).length,
             npmCalls: (read('npm.calls') ?? '').split('\n').filter(Boolean),
-            ghCalled: read('gh.args') !== undefined,
+            ghCalls: (read('gh.calls') ?? '').split('\n').filter(Boolean),
             refused: expectNoRefusal(read('refused'), false),
         };
     }
 
-    it('posts once as the bot, naming the version once the run has it, the run’s page and the job that failed', () => {
+    it('posts once as the bot, naming the version once the run has it, the job that failed and the run', () => {
         const run = notice('Fix A\n\n[skip notification]', { RELEASE_VERSION: '0.3.1' });
         expect(run.status).toBe(0);
         expect(run.output).toBe('');
         expect(run.curlCalls).toBe(1);
-        expect(run.posted).toEqual({
-            channel_id: MATTERMOST.MATTERMOST_BOT_CHANNEL_ID,
-            message: `**${PACKAGE} 0.3.1** release failed\n${RUN} · failed in Release`,
-        });
+        expect(run.posted!.channel_id).toBe(MATTERMOST.MATTERMOST_BOT_CHANNEL_ID);
+        expect(settled(run.posted!.message)).toBe(
+            `${HEADING} v0.3.1 failed\n\`Version\` 0.3.1\n\`Failed at\` Release\n${RUN}\n\`Duration\` 42s`
+        );
         for (const secret of Object.values(MATTERMOST)) expect(run.curlArgs.join('\n')).not.toContain(secret);
-        // It reads neither npm nor GitHub: a failed run may have neither a version nor a release.
+        // It reads neither npm nor the release, which a failed run may not have, only the run's start
+        // and the pull request that merged HEAD, whose body holds a directive line.
         expect(run.npmCalls).toEqual([]);
-        expect(run.ghCalled).toBe(false);
+        expect(run.ghCalls).toEqual([
+            `api repos/${REPOSITORY}/commits/${run.head}/pulls`,
+            `api repos/${REPOSITORY}/actions/runs/4242`,
+        ]);
 
         const early = notice('Fix A', { FAILED_JOB: 'Tests' });
-        expect(early.posted!.message).toBe(`**${PACKAGE}** release failed\n${RUN} · failed in Tests`);
+        expect(settled(early.posted!.message)).toBe(`${HEADING} failed\n\`Failed at\` Tests\n${RUN}\n\`Duration\` 42s`);
+        // HEAD's body holds no directive line, so its pull request is not looked up.
+        expect(early.ghCalls).toEqual([`api repos/${REPOSITORY}/actions/runs/4242`]);
+    });
+
+    it('leaves the Duration line out, with a warning, when the run’s start cannot be read', () => {
+        const run = notice('Fix A', { RELEASE_VERSION: '0.3.1', FAKE_GH_RUN_STATUS: '403' });
+        expect(run.posted!.message).toBe(`${HEADING} v0.3.1 failed\n\`Version\` 0.3.1\n\`Failed at\` Release\n${RUN}`);
+        expect(run.output).toBe(
+            "::warning::The run's start could not be read with gh api, so the post has no Duration line\n"
+        );
     });
 
     it('never fails anything: Mattermost answering 500, or nothing listening, warns naming no host or secret', () => {
@@ -600,12 +696,31 @@ describe('a failed release posts a failure notice', () => {
         expect(notice('Fix a typo').curlCalls).toBe(1);
     });
 
+    it('reads HEAD’s markers through its pull request: a marker the wrap left alone on a line holds nothing', () => {
+        const sentence = 'Fix a typo. Nothing here holds this merge back; a merge that would says [bump:none]';
+        const pull = { number: 5, body: `${sentence}\n` };
+        const merge = `Fix a typo (#5)\n\n${githubWrap(pull.body)}`;
+        // The merge commit holds the marker alone on a line, the description in a sentence.
+        expect(merge.split('\n')).toContain('[bump:none]');
+        expect(notice(merge, {}, false, pull).curlCalls).toBe(1);
+        // Control: with no pull request to read, the merge commit's line holds the release.
+        expect(notice(merge).curlCalls).toBe(0);
+        // A lookup that fails posts the notice: a merge that held may be reported, but a failed
+        // release is never missed.
+        const failed = notice(merge, { FAKE_GH_PULLS_STATUS: '500' });
+        expect(failed.curlCalls).toBe(1);
+        // gh's own error follows it, for whoever reads the log.
+        expect(failed.output).toBe(
+            '::warning::The pull request that merged HEAD could not be looked up with gh api, so the failure notice is posted whatever its markers say\ngh: HTTP 500\n'
+        );
+    });
+
     it('in a dry run prints the notice and posts nothing', () => {
         const run = notice('Fix A', { RELEASE_VERSION: '0.3.1' }, true);
         expect(run.status).toBe(0);
         expect(run.curlCalls).toBe(0);
         expect(run.stdout).toContain('"channel_id": "<MATTERMOST_BOT_CHANNEL_ID>"');
-        expect(run.stdout).toContain(`release failed\\n${RUN} · failed in Release`);
+        expect(run.stdout).toContain(`Release v0.3.1 failed\\n\`Version\` 0.3.1\\n\`Failed at\` Release\\n${RUN}`);
     });
 });
 
@@ -772,6 +887,8 @@ describe('the workflows', () => {
         expect(dryRun.slice(dryRun.indexOf('\non:'), dryRun.indexOf('\njobs:'))).toBe(
             "\non:\n  push:\n  pull_request:\n  workflow_dispatch:\n    inputs:\n      tag:\n        description: Release tag, such as v0.3.0 (empty for the latest release)\n        required: false\n        default: ''\n"
         );
+        // It reads its own run's start for the Duration line.
+        expect(dryRun).toContain('\n    permissions:\n      contents: read\n      actions: read\n    steps:');
         const env = stepEnv(announceStep(dryRun));
         expect(env.DRY_RUN).toBe("'true'");
         expect(env.RELEASE_TAG).toBe('${{ inputs.tag }}');
@@ -786,10 +903,20 @@ describe('the workflows', () => {
 // stand-in is called here directly: once with the right request, which it answers, then with near
 // misses, each of which it refuses and records.
 describe('the stand-ins refuse every request but the right one', () => {
+    const HEAD = 'c'.repeat(40);
+
+    /**
+     * A call in a world with release v0.3.1, on npm too, run 4242, started at 08:00, and HEAD,
+     * which pull request #4 merged.
+     */
     function call(tool: string, args: string[], input = '') {
         const dir = join(runs, String(runCount++));
         mkdirSync(dir);
         writeFileSync(join(dir, 'gh-release.json'), JSON.stringify({ tag_name: 'v0.3.1', body: 'n' }));
+        writeFileSync(
+            join(dir, 'pulls.json'),
+            JSON.stringify([{ number: 4, body: 'b', merge_commit_sha: HEAD, merged_at: '2027-01-15T08:00:00Z' }])
+        );
         const r = spawnSync(join(shimDir, tool), args, {
             encoding: 'utf8',
             input,
@@ -799,6 +926,9 @@ describe('the stand-ins refuse every request but the right one', () => {
                 FAKE_GH_RELEASE: join(dir, 'gh-release.json'),
                 FAKE_GH_RELEASE_REF: 'tags/v0.3.1',
                 FAKE_NPM_VERSION: '0.3.1',
+                GITHUB_RUN_ID: '4242',
+                FAKE_GH_RUN_STARTED: '2027-01-15T08:00:00Z',
+                FAKE_GH_HEAD: HEAD,
             },
         });
         const read = (f: string) => (existsSync(join(dir, f)) ? readFileSync(join(dir, f), 'utf8') : '');
@@ -844,6 +974,32 @@ describe('the stand-ins refuse every request but the right one', () => {
             ['api', path, '--jq', '.', '--method', 'DELETE'],
             ['api', '--method', 'PATCH', path, '-f', 'body=x'],
             ['release', 'view', 'v0.3.1', '--repo', REPOSITORY],
+        ]) {
+            expect(call('gh', args), args.join(' ')).toMatchObject({ status: 1, stdout: '', refused: 1 });
+        }
+    });
+
+    it('GitHub answers only a read of this run’s start and of the pull requests listed for HEAD', () => {
+        const run = `repos/${REPOSITORY}/actions/runs/4242`;
+        expect(call('gh', ['api', run, '--jq', '.run_started_at'])).toMatchObject({
+            status: 0,
+            stdout: '2027-01-15T08:00:00Z\n',
+            refused: 0,
+        });
+        const pulls = `repos/${REPOSITORY}/commits/${HEAD}/pulls`;
+        expect(call('gh', ['api', pulls, '--jq', '.[0].number'])).toMatchObject({
+            status: 0,
+            stdout: '4\n',
+            refused: 0,
+        });
+        for (const args of [
+            ['api', `repos/${REPOSITORY}/actions/runs/4243`, '--jq', '.run_started_at'],
+            ['api', 'repos/langsys/langsys-js-react/actions/runs/4242', '--jq', '.run_started_at'],
+            ['api', `repos/${REPOSITORY}/actions/runs`, '--jq', '.'],
+            ['api', run, '--jq', '.run_started_at', '--method', 'DELETE'],
+            ['api', `repos/${REPOSITORY}/commits/${'d'.repeat(40)}/pulls`, '--jq', '.'],
+            ['api', `repos/langsys/langsys-js-react/commits/${HEAD}/pulls`, '--jq', '.'],
+            ['api', `repos/${REPOSITORY}/commits/${HEAD}`, '--jq', '.'],
         ]) {
             expect(call('gh', args), args.join(' ')).toMatchObject({ status: 1, stdout: '', refused: 1 });
         }

@@ -32,10 +32,15 @@ permissions:
   contents: read
 
 jobs:
+  # The plan reads a commit through the pull request that merged it, with
+  # pull-requests: read, since GitHub writes a merge commit's body wrapped.
   dry-run:
     name: Dry run
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@v5
         with:
@@ -45,6 +50,7 @@ jobs:
         env:
           PACKAGE: langsys-js-vue
           DRY_RUN: 'true'
+          GH_TOKEN: ${{ github.token }}
         run: bash .github/scripts/release-plan.sh
 
   ci:
@@ -61,6 +67,8 @@ jobs:
     permissions:
       contents: write
       id-token: write
+      pull-requests: read
+      actions: read
     outputs:
       version: ${{ steps.plan.outputs.version }}
     steps:
@@ -73,6 +81,7 @@ jobs:
         env:
           PACKAGE: langsys-js-vue
           RELEASE_SUMMARY_FILE: ${{ runner.temp }}/release-summary.md
+          GH_TOKEN: ${{ github.token }}
         run: bash .github/scripts/release-plan.sh
 
       - name: Set up Node
@@ -120,13 +129,17 @@ jobs:
 
   # A run that failed, from its tests to its GitHub release, posts a failure
   # notice in Langsys Logs (spec REL-1), whatever [skip notification] says,
-  # unless its merge carries [bump:none], which releases nothing. It never
-  # fails anything itself.
+  # unless its merge carries [bump:none], which releases nothing, read through
+  # its pull request as the plan reads it. It never fails anything itself.
   release-failed:
     name: Failure notice
     if: github.event_name == 'push' && failure()
     needs: [ci, release]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
     steps:
       - uses: actions/checkout@v5
 
@@ -137,6 +150,7 @@ jobs:
           PACKAGE: langsys-js-vue
           FAILED_JOB: ${{ needs.ci.result == 'failure' && 'Tests' || 'Release' }}
           RELEASE_VERSION: ${{ needs.release.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
           MATTERMOST_BASE_URL: ${{ secrets.MATTERMOST_BASE_URL }}
           MATTERMOST_BOT_TOKEN: ${{ secrets.MATTERMOST_BOT_TOKEN }}
           MATTERMOST_BOT_CHANNEL_ID: ${{ secrets.MATTERMOST_BOT_CHANNEL_ID }}
