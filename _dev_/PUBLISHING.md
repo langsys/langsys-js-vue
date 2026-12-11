@@ -1,114 +1,73 @@
-# Publishing Guide for langsys-js-vue
+# Releasing langsys-js-vue
 
-This project includes an automated publishing script to streamline the release process.
+Every merge to `main` is a release. `.github/workflows/publish.yml` runs on each push to `main`. Once the tests pass, it works out the version, publishes it to npm and tags the merge `vX.Y.Z`. It then makes the GitHub release and announces it in the Langsys Logs channel in Mattermost. A run that fails posts a failure notice there instead. Nobody releases by hand, and nothing is committed to `main` for a release: the version lives in its tag, and `package.json` on `main` says `0.0.0`. This follows spec rules REL-2 (release on merge) and REL-1 (the announcement).
 
-## Prerequisites
+## Choosing the version: markers on the pull request
 
-Before using the publishing scripts, ensure you have:
+The markers are the Langsys API's, read the same way. Put them on the last line of the pull request's description, on a line of their own (`[bump:minor] [deploy_summary]`). A marker named inside a sentence is not read.
 
-1. **GitHub CLI (gh)** installed - [Installation guide](https://cli.github.com/)
-2. **npm** authentication configured for publishing (or trusted publishing via CI — see below)
-3. **Git** configured with push access to the repository
-4. You are on the `main` branch with unpushed commits ready to release
+| Marker                                         | What the merge releases                                                                                                             |
+| ---------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| none                                           | a patch: `0.3.1` after `v0.3.0`                                                                                                     |
+| `[bump:patch]`, `[bump:minor]`, `[bump:major]` | that bump of the last version                                                                                                       |
+| `[version:X.Y.Z]`                              | exactly that version: digits, no leading zero, above the last version and every version npm lists                                   |
+| `[bump:none]`                                  | nothing: the merge lands on `main` without a release                                                                                |
+| `[deploy_summary]`                             | the description, without its marker lines, becomes the release notes                                                                |
+| `[skip notification]`                          | the release is not announced in Langsys Logs, unless `[notify]` is beside it; a failure notice still goes out                       |
+| `[skip changelog]` (on a commit)               | on a line of its own in the commit's message, it leaves the commit out of the release notes' list; named in a sentence, it does not |
 
-> **Before publishing, verify the base-SDK dependency.** `langsys-js-typescript` in `package.json` must be a published semver range (e.g. `^0.5.0`), and `package-lock.json` must resolve it to `registry.npmjs.org`. Never publish with a `file:../langsys-js-typescript` link, an `npm link`, or an `overrides`/`resolutions` redirect in place — a stale local build silently shadowing the real package has burned us before. If you iterated against an unpublished base SDK, revert that override first:
->
-> ```bash
-> grep langsys-js-typescript package.json    # expect a ^x.y.z range, not file:
-> node -e "console.log(require('./package-lock.json').packages['node_modules/langsys-js-typescript'].resolved)"
-> ```
+The merge's own markers decide, in this order: `[version:X.Y.Z]`, `[bump:none]`, `[bump:major]`, `[bump:minor]`, `[bump:patch]`. When the merge has no version marker, the markers on every commit since the last release decide, with `[bump:none]` left out: only the merge itself can hold back a release. Anything else written as `[version:…]` or `[bump:…]` on a marker line, in any letter case or with spaces inside the brackets (`[version:2.0.0-beta.1]`, `[version:2.03.0]`, `[bump:minro]`, `[Bump:Minor]`, `[ bump:minor]`), fails the run, and so do two different `[version:X.Y.Z]` among the markers read.
 
-## Publishing Script
+The last version is the highest `vX.Y.Z` tag in the repository. Every release is a plain `X.Y.Z` above it: there are no pre-releases.
 
-```bash
-npm run release
-# or
-./_dev_/publish.sh
-```
+Without `[deploy_summary]`, the release notes list the subjects of the commits since the last release: at most 15, newest first, without merge commits.
 
-## What the Script Does
+To ship several changes together, merge each with `[bump:none]`, then release them with the last merge's marker.
 
-The publishing script automates the entire release process:
+## Before merging
 
-1. **Verify Prerequisites**
-   - Check GitHub CLI is installed and authenticated
-   - Verify you're on the main branch
-   - Ensure there are unpushed commits to release
+- The pull request's **Release** check is a dry run of the merge. It prints the version and the release notes the merge would release, and whether it would be announced. It runs again whenever the description is edited, so a wrong marker shows before the merge.
+- Merge with a merge commit, the only method the repository allows: it carries the pull request's title and description to `main`.
+- **Verify the base-SDK dependency.** `langsys-js-typescript` in `package.json` must be a published semver range (e.g. `^0.7.4`), and `package-lock.json` must resolve it to `registry.npmjs.org`. Never merge with a `file:../langsys-js-typescript` link, an `npm link`, or an `overrides`/`resolutions` redirect in place: a stale local build silently shadowing the real package has burned us before.
 
-2. **Version Management**
-   - Display current version
-   - Prompt for new version (with suggestion)
-   - Validate version format
-   - Check version doesn't already exist
+    ```bash
+    grep langsys-js-typescript package.json    # expect a ^x.y.z range, not file:
+    node -e "console.log(require('./package-lock.json').packages['node_modules/langsys-js-typescript'].resolved)"
+    ```
 
-3. **Build and Test**
-   - Update version in package.json
-   - Run `npm install` to update package-lock.json
-   - Run `npm run build` to verify everything compiles
+## What a release run does
 
-4. **Git Operations**
-   - Amend the last commit with the version bump
-   - Push to origin
-   - Create and push git tag
+1. **Tests.** It calls `.github/workflows/ci.yml` (typecheck and the unit suite) and stops if they fail. On its own, `ci.yml` runs only for pull requests.
+2. **Version and notes.** `.github/scripts/release-plan.sh` reads the markers, checks the version against the tags and against what npm lists, and writes the release notes.
+3. **Publish, tag and release.** `.github/scripts/release-publish.sh` writes the version into `package.json` for the publish only and runs `npm publish --provenance`. Then `gh release create` tags the merge and makes the GitHub release with the notes. The publish comes first, so a publish that fails leaves the version free and pushes no tag.
+4. **Announcement.** `.github/scripts/announce-release.sh` waits up to five minutes for npm to list the version, then posts it to Langsys Logs. A failed post is a warning and never fails the release.
 
-5. **Release Creation**
-   - Create GitHub release with auto-generated notes
-   - The `release: published` event triggers the npm publish workflow
+If the tests or the release fail, a job of its own posts `**langsys-js-vue** release failed` (with the version once the run has one) and a link to the run, whatever `[skip notification]` says. A merge carrying `[bump:none]` posts none.
 
-6. **Error Handling**
-   - Comprehensive error checking at each step
-   - Automatic rollback option if something fails
+Release runs wait in one queue and run one at a time, tests included, in the order they started waiting, so merges are released in the order they reached `main`, each by its own run with its own markers. When a run finds that a later merge's release already holds its changes (a re-run of an old run), it releases nothing and succeeds.
 
-## Version Format
+## Re-running a release
 
-Versions must follow semantic versioning:
-- Format: `x.y.z` or `x.y.z-tag`
-- Examples: `1.2.3`, `2.0.0-beta.1`
+A merge that already carries its tag is released again as that version. A re-run publishes nothing npm already lists, makes the GitHub release only if it is missing, and announces again. So a post that failed goes out by re-running the run.
 
-## How publishing actually happens (trusted publishing)
+If a run published to npm but failed before its tag, npm lists a version that has no tag, and the next run that counts to it fails before its publish. Push the tag on the first run's merge by hand (`git tag vX.Y.Z <sha> && git push origin vX.Y.Z`), re-run that run, which makes the release and announces it, then re-run the later failed runs.
 
-The local script **does not** run `npm publish`. Creating the GitHub Release fires `.github/workflows/publish.yml`, which runs `npm ci` → `npm run typecheck` → `npm test` → `npm run build` → `npm publish --provenance` inside the `npm-publish` GitHub Environment using OIDC. No long-lived npm token is stored anywhere.
+## The first release on merge
 
-The three trust-handshake strings must stay in sync:
+Until the first release made on a merge, every merge carries `[version:X.Y.Z]`, which releases that version, or `[bump:none]`, which merges without releasing; anything else fails the run before anything is published. `main` can hold changes past the last tag that a computed version would misname. That holds for the merge that adds the workflow, and for every merge after it until one names its version, so a hold with `[bump:none]`, or a release run that failed, does not end it. The run tells by the last version's tag: a tag on a commit without `.github/scripts/release-markers.sh` was not released on a merge.
+
+## Trusted publishing
+
+There is no npm token anywhere. The release job publishes through npm's trusted publishing (OIDC) inside the `npm-publish` GitHub Environment. Three strings must stay in sync, or the publish fails:
+
 - GitHub Environment name: `npm-publish`
 - npm trusted publisher config: Environment `npm-publish`, workflow filename `publish.yml`
 - `.github/workflows/publish.yml`: `environment: npm-publish`
 
-## Manual Publishing (fallback)
+## Repository settings
 
-```bash
-git checkout main && git status
-# bump "version" in package.json
-npm install
-npm run build
-git add package.json package-lock.json
-git commit -m "chore: bump version to x.y.z"
-git push origin main
-git tag -a vx.y.z -m "Release vx.y.z"
-git push origin vx.y.z
-gh release create vx.y.z --title "vx.y.z" --notes "Release notes here"
-# then either let CI publish, or: npm publish
-```
+- **Merging.** A pull request's description reaches `main`, markers and all, only if the merge writes it there. The repository merges only with a merge commit, titled and written as the pull request is (merge commit title `PR_TITLE`, message `PR_BODY`), with squash and rebase merging off.
+- **The environment.** The `npm-publish` environment's deployment rules let `main` deploy: rules limited to `v*` tags refuse the release job.
+- **Secrets.** `MATTERMOST_BASE_URL`, `MATTERMOST_BOT_TOKEN` and `MATTERMOST_BOT_CHANNEL_ID` are repository secrets. The **Release announcement (dry run)** workflow says whether each one reaches a run.
 
-## Troubleshooting
-
-### GitHub CLI Not Found
-Install the GitHub CLI from https://cli.github.com/
-
-### Permission Denied (script not executable)
-```bash
-chmod +x _dev_/publish.sh
-```
-
-### Rollback Failed
-```bash
-git reset --hard HEAD~1
-git tag -d vx.y.z
-git push origin :refs/tags/vx.y.z
-```
-
-## Security Notes
-
-- Never commit sensitive credentials.
-- Prefer trusted publishing (OIDC) over long-lived npm tokens.
-- Use GitHub's built-in secrets/environments for CI/CD automation.
+Read the first two back with `GITHUB_REPOSITORY=langsys/langsys-js-vue bash .github/scripts/check-merge-settings.sh`, as someone allowed to see them: a workflow's own token cannot.

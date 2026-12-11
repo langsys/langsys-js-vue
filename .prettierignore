@@ -29,3 +29,7 @@ test/fixtures/var-naming-vectors.json
 
 # Vendored byte-exact from langsys-php-laravel; cited by blob
 test/fixtures/laravel-inertia-failed-form-page.json
+
+# Vendored byte-exact from mattermost/marked (lib/marked.js at 467bc9e, the fork Mattermost's web
+# and desktop apps render with); cited by blob
+test/fixtures/mattermost-marked.cjs
