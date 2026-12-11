@@ -5,6 +5,8 @@
 // the plan. check-merge-settings.sh reads the repository's merge settings back by hand. They run
 // here with real bash, git and jq, against git histories built in the test, behind stand-ins for
 // npm (a registry), gh (GitHub's releases and the repository's settings) and curl (Mattermost).
+// Each answers only the requests the scripts must make and refuses any other, and a case fails on
+// any refusal (spec CONF-2).
 // The version vectors are the spec's, which give what the Langsys API's deploy-server.sh gives
 // for the same messages wherever REL-2 does not say otherwise.
 
@@ -23,6 +25,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { MATTERMOST, MATTERMOST_CURL, REFUSE } from '../test/helpers/release-stand-ins';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const SCRIPTS = join(ROOT, '.github/scripts');
@@ -34,11 +37,9 @@ const PACKAGE = 'langsys-js-vue';
 /** Each case builds git histories and runs real bash, git and jq: seconds on a loaded machine. */
 const SLOW = 30_000;
 const REPOSITORY = 'langsys/langsys-js-vue';
-const MATTERMOST = {
-    MATTERMOST_BASE_URL: 'https://chat.example.test/api/v4',
-    MATTERMOST_BOT_TOKEN: 'bot-token-not-to-print',
-    MATTERMOST_BOT_CHANNEL_ID: 'channel-id-not-to-print',
-};
+/** The flags of each read of npm: the plan's of the versions, and a re-run's or the announcement's of one version. */
+const NPM_VERSIONS_READ = '--json --prefer-online --fetch-retries=2 --fetch-timeout=20000';
+const NPM_VERSION_READ = '--prefer-online --fetch-retries=0 --fetch-timeout=20000';
 
 /**
  * The git binary itself, first on every PATH here: on macOS, /usr/bin/git is a launcher that
@@ -57,29 +58,36 @@ const GIT_ENV = {
     GIT_CONFIG_NOSYSTEM: '1',
 };
 
+// Each stand-in answers only the requests the release scripts make, and refuses any other
+// (REFUSE), which fails the case.
 const SHIMS: Record<string, string> = {
-    // A registry. `npm pkg set version=X` writes package.json; `npm view <pkg>@<v> version` lists
-    // what FAKE_DIR/registry holds, or misses as npm does (E404); `npm view <pkg> versions --json`
-    // answers its versions as npm does (one version as a string, and E404 in JSON for a package
-    // never published); every read fails as a network error with FAKE_NPM_VIEW_FAILS; `npm
-    // publish` refuses a version the registry holds, as npm does, fails with FAKE_NPM_PUBLISH_FAILS
-    // and otherwise adds it.
+    // A registry holding one package. `npm pkg set version=X` writes package.json; `npm view <pkg>
+    // versions --json`, with the plan's flags, answers the versions FAKE_DIR/registry holds as npm
+    // does (one version as a string, and E404 in JSON for a package never published); `npm view
+    // <pkg>@<v> version`, with a re-run's flags, lists the version or misses as npm does (E404);
+    // every read fails as a network error with FAKE_NPM_VIEW_FAILS; `npm publish --provenance`
+    // publishes package.json's version of this package, refuses a version the registry holds as npm
+    // does, and fails with FAKE_NPM_PUBLISH_FAILS.
     npm: `#!/usr/bin/env bash
+${REFUSE}
 printf '%s\\n' "$*" >> "$FAKE_DIR/npm.calls"
-case "$1" in
-  pkg)
+case "$*" in
+  "pkg set version="*)
+    [ $# -eq 3 ] || refuse "$@"
     jq --arg v "\${3#version=}" '.version = $v' package.json > package.json.new && mv package.json.new package.json ;;
-  view)
+  "view ${PACKAGE} versions ${NPM_VERSIONS_READ}")
     if [ -n "\${FAKE_NPM_VIEW_FAILS:-}" ]; then echo "npm error code ETIMEDOUT" >&2; exit 1; fi
-    if [ "$3" = versions ]; then
-      if [ ! -s "$FAKE_DIR/registry" ]; then
-        printf '{"error": {"code": "E404", "summary": "Not Found"}}\\n'; echo "npm error code E404" >&2; exit 1
-      fi
-      jq -Rn '[inputs] | if length == 1 then .[0] else . end' "$FAKE_DIR/registry"; exit 0
+    if [ ! -s "$FAKE_DIR/registry" ]; then
+      printf '{"error": {"code": "E404", "summary": "Not Found"}}\\n'; echo "npm error code E404" >&2; exit 1
     fi
-    v=\${2##*@}
+    jq -Rn '[inputs] | if length == 1 then .[0] else . end' "$FAKE_DIR/registry" ;;
+  "view ${PACKAGE}@"*" version ${NPM_VERSION_READ}")
+    [ $# -eq 6 ] || refuse "$@"
+    if [ -n "\${FAKE_NPM_VIEW_FAILS:-}" ]; then echo "npm error code ETIMEDOUT" >&2; exit 1; fi
+    v=\${2#${PACKAGE}@}
     if grep -qxF "$v" "$FAKE_DIR/registry"; then echo "$v"; else echo "npm error 404 No match found" >&2; exit 1; fi ;;
-  publish)
+  "publish --provenance")
+    [ "$(jq -r .name package.json)" = ${PACKAGE} ] || refuse "$@"
     if [ -n "\${FAKE_NPM_PUBLISH_FAILS:-}" ]; then echo "npm error code E500" >&2; exit 1; fi
     v=$(jq -r .version package.json)
     if grep -qxF "$v" "$FAKE_DIR/registry"; then
@@ -87,63 +95,68 @@ case "$1" in
     fi
     echo "$v" >> "$FAKE_DIR/registry"
     echo "npm publish $v" >> "$FAKE_DIR/order" ;;
+  *) refuse "$@" ;;
 esac
 `,
-    // GitHub: releases in FAKE_DIR/releases/<tag>.json as the REST API gives them, made by
-    // \`gh release create\` (which also makes the tag on GitHub, recorded in FAKE_DIR/order), read by
-    // \`gh release view\` and \`gh api …/releases/tags/<tag>\`; \`gh api repos/<owner>/<repo>\` answers
-    // FAKE_GH_REPO, or fails when FAKE_GH_REPO_FAILS is set; its environment, its deployment rules
-    // and its main branch answer FAKE_GH_ENVIRONMENT, FAKE_GH_POLICIES and FAKE_GH_BRANCH, and
-    // fail as GitHub does for a reader not allowed to see them when they are unset.
+    // GitHub, for this repository: releases in FAKE_DIR/releases/<tag>.json as the REST API gives
+    // them. `gh release create`, with the repository, HEAD as its target, the tag as its title and
+    // the notes from a file, makes one and its tag on GitHub (recorded in FAKE_DIR/order), and
+    // refuses a tag that already has one, as GitHub does; `gh release view --repo` and `gh api
+    // …/releases/tags/<tag>` read one. `gh api repos/<owner>/<repo>` answers FAKE_GH_REPO, or
+    // fails when FAKE_GH_REPO_FAILS is set; the npm-publish environment, its deployment rules and the
+    // main branch answer FAKE_GH_ENVIRONMENT, FAKE_GH_POLICIES and FAKE_GH_BRANCH, and fail as GitHub
+    // does for a reader not allowed to see them when they are unset.
     gh: `#!/usr/bin/env bash
+${REFUSE}
 printf '%s\\n' "$*" >> "$FAKE_DIR/gh.calls"
 releases="$FAKE_DIR/releases"
 if [ "$1 $2" = "release view" ]; then
+  [ $# -eq 7 ] && [ "$4 $5 $6 $7" = "--repo ${REPOSITORY} --json tagName" ] || refuse "$@"
   [ -f "$releases/$3.json" ] || { echo "release not found" >&2; exit 1; }
   exit 0
 fi
 if [ "$1 $2" = "release create" ]; then
-  tag=$3; shift 3; target=""; notes=""
-  while [ $# -gt 0 ]; do
-    case "$1" in --target) target=$2; shift ;; --notes-file) notes=$2; shift ;; esac
-    shift
+  [ $# -eq 11 ] || refuse "$@"
+  tag=$3; repo=""; target=""; title=""; notes=""
+  for i in 4 6 8 10; do
+    j=$((i + 1))
+    case "\${!i}" in
+      --repo) repo=\${!j} ;; --target) target=\${!j} ;; --title) title=\${!j} ;; --notes-file) notes=\${!j} ;;
+      *) refuse "$@" ;;
+    esac
   done
+  [[ $tag =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ ]] && [ "$repo" = ${REPOSITORY} ] && [[ $target =~ ^[0-9a-f]{40}$ ]] \\
+    && [ "$title" = "$tag" ] && [ -f "$notes" ] || refuse "$@"
+  if [ -f "$releases/$tag.json" ]; then echo "HTTP 422: Validation Failed (tag_name already_exists)" >&2; exit 1; fi
   jq -n --arg tag "$tag" --arg target "$target" --rawfile body "$notes" \\
     '{tag_name: $tag, target_commitish: $target, body: $body}' > "$releases/$tag.json"
   echo "gh release create $tag $target" >> "$FAKE_DIR/order"
   exit 0
 fi
-if [ "$1" = api ]; then
-  filter=""; [ "\${3:-}" = --jq ] && filter=$4
-  case "$2" in
-    repos/*/releases/tags/*)
-      tag=\${2##*/}
-      [ -f "$releases/$tag.json" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
-      jq "$filter" "$releases/$tag.json" ;;
-    repos/*/environments/*/deployment-branch-policies)
-      [ -n "\${FAKE_GH_POLICIES:-}" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
-      printf '%s' "$FAKE_GH_POLICIES" | jq -r "$filter" ;;
-    repos/*/environments/*)
-      [ -n "\${FAKE_GH_ENVIRONMENT:-}" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
-      printf '%s' "$FAKE_GH_ENVIRONMENT" | jq -r "$filter" ;;
-    repos/*/branches/main)
-      [ -n "\${FAKE_GH_BRANCH:-}" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
-      printf '%s' "$FAKE_GH_BRANCH" | jq -r "$filter" ;;
-    *)
-      if [ -n "\${FAKE_GH_REPO_FAILS:-}" ]; then echo "gh: Bad credentials (HTTP 401)" >&2; exit 1; fi
-      printf '%s' "$FAKE_GH_REPO" | jq -r "$filter" ;;
-  esac
-  exit 0
-fi
-echo "unexpected gh call: $*" >&2
-exit 1
+[ $# -eq 4 ] && [ "$1" = api ] && [ "$3" = --jq ] || refuse "$@"
+filter=$4
+case "$2" in
+  repos/${REPOSITORY}/releases/tags/v*)
+    tag=\${2##*/}
+    [ "$2" = "repos/${REPOSITORY}/releases/tags/$tag" ] || refuse "$@"
+    [ -f "$releases/$tag.json" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+    jq "$filter" "$releases/$tag.json" ;;
+  repos/${REPOSITORY}/environments/npm-publish/deployment-branch-policies)
+    [ -n "\${FAKE_GH_POLICIES:-}" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+    printf '%s' "$FAKE_GH_POLICIES" | jq -r "$filter" ;;
+  repos/${REPOSITORY}/environments/npm-publish)
+    [ -n "\${FAKE_GH_ENVIRONMENT:-}" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+    printf '%s' "$FAKE_GH_ENVIRONMENT" | jq -r "$filter" ;;
+  repos/${REPOSITORY}/branches/main)
+    [ -n "\${FAKE_GH_BRANCH:-}" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+    printf '%s' "$FAKE_GH_BRANCH" | jq -r "$filter" ;;
+  repos/${REPOSITORY})
+    if [ -n "\${FAKE_GH_REPO_FAILS:-}" ]; then echo "gh: Bad credentials (HTTP 401)" >&2; exit 1; fi
+    printf '%s' "$FAKE_GH_REPO" | jq -r "$filter" ;;
+  *) refuse "$@" ;;
+esac
 `,
-    // Mattermost: records each post's body and answers 201.
-    curl: `#!/usr/bin/env bash
-cat >> "$FAKE_DIR/posts"
-printf '\\n' >> "$FAKE_DIR/posts"
-printf 201
-`,
+    curl: MATTERMOST_CURL,
 };
 
 let work = '';
@@ -163,6 +176,16 @@ beforeAll(() => {
 afterAll(() => {
     rmSync(work, { recursive: true, force: true });
 });
+
+/**
+ * Fails the case on any request a stand-in refused as not the right one: a refusal must never pass
+ * for an answer, which a script may read as a miss (no release yet, a version npm does not list).
+ */
+function expectNoRefusal(fakeDir: string): void {
+    const file = join(fakeDir, 'refused');
+    const refused = existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter(Boolean) : [];
+    expect(refused, 'a stand-in refused a request that is not the right one').toEqual([]);
+}
 
 function fresh(prefix: string): string {
     const dir = join(work, `${prefix}-${count++}`);
@@ -279,6 +302,7 @@ function plan(
         Object.assign(env, { DRY_RUN: 'true', GITHUB_EVENT_PATH: join(dir, 'event.json') });
     }
     const r = spawnSync('bash', [script], { cwd: repo.dir, env, encoding: 'utf8' });
+    expectNoRefusal(worldDir);
     const outputs: Record<string, string> = {};
     if (existsSync(env.GITHUB_OUTPUT!)) {
         for (const line of readFileSync(env.GITHUB_OUTPUT!, 'utf8').split('\n').filter(Boolean)) {
@@ -487,6 +511,7 @@ describe('the version', { timeout: SLOW }, () => {
             encoding: 'utf8',
             env: { ...GIT_ENV, PATH: `${shimDir}:${PATH}`, FAKE_DIR: dir, PACKAGE, FAKE_NPM_VIEW_FAILS: '1' },
         });
+        expectNoRefusal(dir);
         expect(failing.status).toBe(1);
         expect(failing.stdout).toContain("::error::npm's list of the versions of langsys-js-vue could not be read.");
         expect(released(plan(build('')))).toBe('1.0.1');
@@ -950,6 +975,7 @@ function releaseRun(
     }
     const result = (r: ReturnType<typeof spawnSync> | undefined) =>
         r && { status: r.status, output: `${r.stdout}${r.stderr}` };
+    expectNoRefusal(worldDir);
     return {
         plan: p,
         publish: result(publish),
@@ -1186,6 +1212,7 @@ describe('a run that fails', { timeout: SLOW }, () => {
                 GITHUB_RUN_ID: RUN_ID,
             },
         });
+        expectNoRefusal(dir);
         expect(r.status).toBe(0);
         expect(r.stdout).toBe(
             '::warning::Not set for this run: MATTERMOST_BASE_URL MATTERMOST_BOT_TOKEN MATTERMOST_BOT_CHANNEL_ID; the failure notice was not posted in Langsys Logs\n'
@@ -1233,6 +1260,7 @@ describe('the repository settings, read back by hand', { timeout: SLOW }, () => 
         if (policies !== undefined) env.FAKE_GH_POLICIES = JSON.stringify(policies);
         if (branch !== undefined) env.FAKE_GH_BRANCH = JSON.stringify(branch);
         const r = spawnSync('bash', [SETTINGS], { encoding: 'utf8', env });
+        expectNoRefusal(dir);
         return { status: r.status, output: `${r.stdout}${r.stderr}` };
     }
 
@@ -1455,6 +1483,195 @@ describe('the workflows', { timeout: SLOW }, () => {
         // A manual run of anything else is a dry run.
         for (const name of names.filter((n) => /workflow_dispatch/.test(workflow(n)))) {
             expect(workflow(name), name).toContain("DRY_RUN: 'true'");
+        }
+    });
+});
+
+// CONF-2 counts these tests only if the stand-ins refuse every request but the right one. Each
+// stand-in is called here directly: with each request the scripts make, which it answers, then
+// with near misses, each of which it refuses and records.
+describe('the stand-ins refuse every request but the right one', { timeout: SLOW }, () => {
+    const SHA = 'a'.repeat(40);
+
+    /** A call in a world whose registry lists 1.0.0 and whose repository has v1.0.0's release. */
+    function call(tool: string, args: string[], { name = PACKAGE, version = '1.0.1' } = {}) {
+        const dir = world(['1.0.0'], { 'v1.0.0': 'old' });
+        writeFileSync(join(dir, 'package.json'), JSON.stringify({ name, version }));
+        writeFileSync(join(dir, 'notes.md'), 'new');
+        const r = spawnSync(join(shimDir, tool), args, {
+            cwd: dir,
+            encoding: 'utf8',
+            env: {
+                PATH,
+                FAKE_DIR: dir,
+                FAKE_GH_REPO: '{"allow_merge_commit": true}',
+                FAKE_GH_ENVIRONMENT: '{"deployment_branch_policy": null}',
+                FAKE_GH_POLICIES: '{"branch_policies": []}',
+                FAKE_GH_BRANCH: '{"protected": true}',
+            },
+        });
+        const read = (f: string) => (existsSync(join(dir, f)) ? readFileSync(join(dir, f), 'utf8') : '');
+        return {
+            status: r.status,
+            stdout: r.stdout,
+            refused: read('refused').split('\n').filter(Boolean).length,
+            registry: read('registry').split('\n').filter(Boolean),
+            release: state(dir).release('v1.0.1'),
+        };
+    }
+
+    it('npm answers the plan’s read of the versions, a read of one version, the version’s write and the publish', () => {
+        expect(call('npm', ['view', PACKAGE, 'versions', ...NPM_VERSIONS_READ.split(' ')])).toMatchObject({
+            status: 0,
+            stdout: '"1.0.0"\n',
+            refused: 0,
+        });
+        expect(call('npm', ['view', `${PACKAGE}@1.0.0`, 'version', ...NPM_VERSION_READ.split(' ')])).toMatchObject({
+            status: 0,
+            stdout: '1.0.0\n',
+            refused: 0,
+        });
+        expect(call('npm', ['pkg', 'set', 'version=1.0.1'])).toMatchObject({ status: 0, refused: 0 });
+        expect(call('npm', ['publish', '--provenance'])).toMatchObject({
+            status: 0,
+            refused: 0,
+            registry: ['1.0.0', '1.0.1'],
+        });
+        // A version the registry holds is refused as npm refuses it, not as a wrong request.
+        expect(call('npm', ['publish', '--provenance'], { version: '1.0.0' })).toMatchObject({
+            status: 1,
+            refused: 0,
+            registry: ['1.0.0'],
+        });
+    });
+
+    it('npm refuses another package, a read npm may answer from its cache, and any other command', () => {
+        const versions = NPM_VERSIONS_READ.split(' ');
+        const version = NPM_VERSION_READ.split(' ');
+        for (const args of [
+            ['view', 'langsys-js-typescript', 'versions', ...versions],
+            ['view', PACKAGE, 'versions', '--json'],
+            ['view', PACKAGE, 'versions', '--json', '--fetch-retries=2', '--fetch-timeout=20000'],
+            ['view', 'langsys-js-typescript@1.0.0', 'version', ...version],
+            ['view', `${PACKAGE}@1.0.0`, 'version', '--fetch-retries=0', '--fetch-timeout=20000'],
+            ['view', `${PACKAGE}@1.0.0`, 'version', 'extra', ...version],
+            ['pkg', 'set', 'name=langsys-js-react'],
+            ['pkg', 'set', 'version=1.0.1', 'name=x'],
+            ['publish'],
+            ['publish', '--provenance', '--tag', 'next'],
+            ['unpublish', `${PACKAGE}@1.0.0`],
+            ['dist-tag', 'add', `${PACKAGE}@1.0.0`, 'latest'],
+        ]) {
+            expect(call('npm', args), args.join(' ')).toMatchObject({ status: 1, stdout: '', refused: 1 });
+        }
+        expect(call('npm', ['publish', '--provenance'], { name: 'langsys-js-react' })).toMatchObject({
+            status: 1,
+            refused: 1,
+            registry: ['1.0.0'],
+        });
+    });
+
+    it('GitHub answers the release’s read and making, and the settings’ reads, of this repository', () => {
+        const create = ['release', 'create', 'v1.0.1', '--repo', REPOSITORY, '--target', SHA, '--title', 'v1.0.1'];
+        expect(call('gh', ['release', 'view', 'v1.0.0', '--repo', REPOSITORY, '--json', 'tagName'])).toMatchObject({
+            status: 0,
+            refused: 0,
+        });
+        expect(call('gh', ['release', 'view', 'v1.0.1', '--repo', REPOSITORY, '--json', 'tagName'])).toMatchObject({
+            status: 1,
+            refused: 0,
+        });
+        expect(call('gh', [...create, '--notes-file', 'notes.md'])).toMatchObject({
+            status: 0,
+            refused: 0,
+            release: { tag_name: 'v1.0.1', target_commitish: SHA, body: 'new' },
+        });
+        // A tag that already has its release is refused as GitHub refuses it, not as a wrong request.
+        expect(
+            call('gh', [
+                'release',
+                'create',
+                'v1.0.0',
+                '--repo',
+                REPOSITORY,
+                '--target',
+                SHA,
+                '--title',
+                'v1.0.0',
+                '--notes-file',
+                'notes.md',
+            ])
+        ).toMatchObject({ status: 1, refused: 0 });
+        expect(call('gh', ['api', `repos/${REPOSITORY}/releases/tags/v1.0.0`, '--jq', '.body'])).toMatchObject({
+            status: 0,
+            stdout: '"old"\n',
+            refused: 0,
+        });
+        for (const [path, answer] of [
+            [`repos/${REPOSITORY}`, 'true\n'],
+            [`repos/${REPOSITORY}/environments/npm-publish`, 'null\n'],
+            [`repos/${REPOSITORY}/environments/npm-publish/deployment-branch-policies`, '[]\n'],
+            [`repos/${REPOSITORY}/branches/main`, 'true\n'],
+        ]) {
+            const filter = path.endsWith('policies')
+                ? '.branch_policies'
+                : path.endsWith('main')
+                  ? '.protected'
+                  : path.endsWith('publish')
+                    ? '.deployment_branch_policy'
+                    : '.allow_merge_commit';
+            expect(call('gh', ['api', path!, '--jq', filter]), path).toMatchObject({
+                status: 0,
+                stdout: answer,
+                refused: 0,
+            });
+        }
+    });
+
+    it('GitHub refuses another repository, a release made without its repository, target, title or notes file, and any write', () => {
+        const create = ['release', 'create', 'v1.0.1'];
+        for (const args of [
+            ['release', 'view', 'v1.0.0', '--json', 'tagName'],
+            ['release', 'view', 'v1.0.0', '--repo', 'langsys/langsys-js-react', '--json', 'tagName'],
+            [...create, '--target', SHA, '--title', 'v1.0.1', '--notes-file', 'notes.md'],
+            [
+                ...create,
+                '--repo',
+                'langsys/langsys-js-react',
+                '--target',
+                SHA,
+                '--title',
+                'v1.0.1',
+                '--notes-file',
+                'notes.md',
+            ],
+            [...create, '--repo', REPOSITORY, '--target', 'main', '--title', 'v1.0.1', '--notes-file', 'notes.md'],
+            [...create, '--repo', REPOSITORY, '--target', SHA, '--title', '1.0.1', '--notes-file', 'notes.md'],
+            [...create, '--repo', REPOSITORY, '--target', SHA, '--title', 'v1.0.1', '--notes', 'new'],
+            [...create, '--repo', REPOSITORY, '--target', SHA, '--title', 'v1.0.1', '--notes-file', 'missing.md'],
+            [
+                ...create,
+                '--repo',
+                REPOSITORY,
+                '--target',
+                SHA,
+                '--title',
+                'v1.0.1',
+                '--notes-file',
+                'notes.md',
+                '--draft',
+            ],
+            ['release', 'delete', 'v1.0.0', '--repo', REPOSITORY, '--yes'],
+            ['api', 'repos/langsys/langsys-js-react', '--jq', '.'],
+            ['api', `repos/${REPOSITORY}/releases/latest`, '--jq', '.'],
+            ['api', `repos/${REPOSITORY}/releases/tags/v1.0.0/assets`, '--jq', '.'],
+            ['api', `repos/${REPOSITORY}/environments/production`, '--jq', '.'],
+            ['api', `repos/${REPOSITORY}/branches/master`, '--jq', '.'],
+            ['api', `repos/${REPOSITORY}/branches/main`, '--jq', '.protected', '-X', 'PUT'],
+            ['api', `repos/${REPOSITORY}`],
+            ['api', '--method', 'PATCH', `repos/${REPOSITORY}`, '-F', 'allow_squash_merge=true'],
+        ]) {
+            expect(call('gh', args), args.join(' ')).toMatchObject({ status: 1, stdout: '', refused: 1 });
         }
     });
 });

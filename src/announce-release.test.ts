@@ -1,7 +1,8 @@
 // REL-1: every release is announced in the Langsys Logs channel by
 // .github/scripts/announce-release.sh, run here with real bash and jq. Stand-ins for curl, npm and
-// gh go first on PATH, so nothing is posted and no socket is opened. The curl stand-in is a
-// stand-in Mattermost: it answers 201 only to what Mattermost accepts, and records the arguments
+// gh go first on PATH, so nothing is posted and no socket is opened. Each answers only the request
+// the script must make and refuses any other, and a case fails on any refusal (spec CONF-2). The
+// curl stand-in is a Mattermost: it answers 201 only to the bot's post, and records the arguments
 // curl was given, the request it would send and the body.
 //
 // The >128 KiB case means something only on Linux, which refuses a single argument or environment
@@ -24,6 +25,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { MATTERMOST, MATTERMOST_CURL, REFUSE } from '../test/helpers/release-stand-ins';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const SCRIPT = join(ROOT, '.github/scripts/announce-release.sh');
@@ -31,73 +33,34 @@ const PACKAGE = 'langsys-js-vue';
 const REPOSITORY = 'langsys/langsys-js-vue';
 const NPM_READ = '--prefer-online --fetch-retries=0 --fetch-timeout=20000';
 const ZWSP = '\u200b';
-const MATTERMOST = {
-    MATTERMOST_BASE_URL: 'https://chat.example.test/api/v4',
-    MATTERMOST_BOT_TOKEN: 'bot-token-not-to-print',
-    MATTERMOST_BOT_CHANNEL_ID: 'channel-id-not-to-print',
-};
 const SECRET_NAMES = Object.keys(MATTERMOST);
 /** What a dry run is handed: whether each secret is set. */
 const SET = Object.fromEntries(SECRET_NAMES.map((n) => [n, 'true']));
 
 const SHIMS: Record<string, string> = {
-    // A stand-in Mattermost behind curl's command line. Records the arguments, the URL and headers
-    // curl would send (from -H, and from a -K config file as curl reads it) and the body. Answers
-    // 201 only to POST <base>/posts with the bearer token, a JSON content type and a body of exactly
-    // channel_id (the channel) and message, and refuses anything else; FAKE_CURL_STATUS overrides
-    // the answer. Like curl, it writes the response to stdout unless -o sends it elsewhere, then
-    // what -w asks for. FAKE_CURL_EXIT=7 is nothing listening: curl's error, which names the host,
-    // on stderr, and 000.
-    curl: `#!/usr/bin/env bash
-printf '%s\\n' "$@" > "$FAKE_DIR/curl.args"
-prev=""; w=""; o=""; method=""
-for a in "$@"; do
-  case "$prev" in
-    -H) printf '%s\\n' "$a" >> "$FAKE_DIR/curl.headers" ;;
-    -K) sed -n 's/^header = //p' "$a" | jq -r . >> "$FAKE_DIR/curl.headers"
-        sed -n 's/^url = //p' "$a" | jq -j . > "$FAKE_DIR/curl.url" ;;
-    -w) w=$a ;;
-    -o) o=$a ;;
-    -X) method=$a ;;
-  esac
-  prev=$a
-done
-cat > "$FAKE_DIR/curl.body"
-echo x >> "$FAKE_DIR/curl.calls"
-if [ "\${FAKE_CURL_EXIT:-0}" != 0 ]; then
-  echo "curl: (7) Failed to connect to chat.example.test port 443" >&2
-  if [ "$w" = '%{http_code}' ]; then printf 000; fi
-  exit "$FAKE_CURL_EXIT"
-fi
-status=201
-if ! jq -e --arg c "$FAKE_MM_CHANNEL" '(keys == ["channel_id", "message"]) and .channel_id == $c and (.message | type == "string")' "$FAKE_DIR/curl.body" > /dev/null 2>&1; then status=400; fi
-if ! grep -qxF "Content-Type: application/json" "$FAKE_DIR/curl.headers"; then status=415; fi
-if ! grep -qxF "Authorization: Bearer $FAKE_MM_TOKEN" "$FAKE_DIR/curl.headers"; then status=401; fi
-if [ "$(cat "$FAKE_DIR/curl.url" 2>/dev/null)" != "$FAKE_MM_BASE/posts" ]; then status=404; fi
-if [ "$method" != POST ]; then status=405; fi
-status="\${FAKE_CURL_STATUS:-$status}"
-if [ "$o" != /dev/null ]; then printf '{"status_code": %s}' "$status"; fi
-if [ "$w" = '%{http_code}' ]; then printf '%s' "$status"; fi
-exit 0
-`,
-    // \`npm view <package>@<version> version …\`: takes FAKE_NPM_SLEEP seconds, then misses
-    // FAKE_NPM_MISSES times as npm does (E404), then lists the version.
+    curl: MATTERMOST_CURL,
+    // npm, answering only `npm view <package>@<version> version` with the read's flags, for the
+    // package and the version the run announces (FAKE_NPM_VERSION). It takes FAKE_NPM_SLEEP seconds,
+    // then misses FAKE_NPM_MISSES times as npm does (E404), then lists the version.
     npm: `#!/usr/bin/env bash
+${REFUSE}
 printf '%s\\n' "$*" >> "$FAKE_DIR/npm.calls"
+[ -n "\${FAKE_NPM_VERSION:-}" ] && [ $# -eq 6 ] && [ "$*" = "view ${PACKAGE}@$FAKE_NPM_VERSION version ${NPM_READ}" ] || refuse "$@"
 n=$(wc -l < "$FAKE_DIR/npm.calls")
 if [ -n "\${FAKE_NPM_SLEEP:-}" ]; then sleep "$FAKE_NPM_SLEEP"; fi
 if [ "$n" -le "\${FAKE_NPM_MISSES:-0}" ]; then echo "npm error 404 No match found" >&2; exit 1; fi
-echo "\${2##*@}"
+echo "$FAKE_NPM_VERSION"
 `,
-    // \`gh api repos/<owner>/<repo>/releases/… --jq <filter>\`: applies the filter to FAKE_GH_RELEASE,
-    // a release as the REST API gives it. FAKE_GH_STATUS=404 is a tag with no release; any other
-    // value is a failed read.
+    // GitHub, answering only `gh api repos/<owner>/<repo>/releases/<FAKE_GH_RELEASE_REF> --jq <filter>`,
+    // the release the run reads (`tags/<tag>` or `latest`), by applying the filter to
+    // FAKE_GH_RELEASE, a release as the REST API gives it. FAKE_GH_STATUS=404 is a tag with no
+    // release; any other value is a failed read.
     gh: `#!/usr/bin/env bash
+${REFUSE}
 printf '%s\\n' "$@" > "$FAKE_DIR/gh.args"
+[ $# -eq 4 ] && [ "$1" = api ] && [ "$2" = "repos/${REPOSITORY}/releases/\${FAKE_GH_RELEASE_REF:-}" ] && [ "$3" = --jq ] || refuse "$@"
 if [ -n "\${FAKE_GH_STATUS:-}" ]; then echo "gh: Not Found (HTTP $FAKE_GH_STATUS)" >&2; exit 1; fi
-filter=""
-while [ $# -gt 0 ]; do if [ "$1" = --jq ]; then filter=$2; shift; fi; shift; done
-jq "$filter" "$FAKE_GH_RELEASE"
+jq "$4" "$FAKE_GH_RELEASE"
 `,
 };
 
@@ -135,15 +98,33 @@ interface Run {
     curlCalls: number;
     npmCalls: string[];
     ghArgs: string[] | undefined;
+    /** The requests a stand-in refused as not the right one. */
+    refused: string[];
     seconds: number;
+}
+
+/**
+ * Fails the case on any request a stand-in refused, unless the case sends one on purpose: a
+ * refusal must never pass for an answer, which the script may read as a mere warning or a miss.
+ */
+function expectNoRefusal(refused: string | undefined, onPurpose: boolean): string[] {
+    const lines = (refused ?? '').split('\n').filter(Boolean);
+    if (!onPurpose) expect(lines, 'a stand-in refused a request that is not the right one').toEqual([]);
+    return lines;
 }
 
 /**
  * Runs the script as publish.yml's release run does, reading back by its tag the release the run
  * made, or, with `dryRun`, as announce-dry-run.yml does, reading the latest release or a tag. Both
- * read the release with `gh api`.
+ * read the release with `gh api`. `refusedOnPurpose` is for a case that sends a request a stand-in
+ * refuses.
  */
-function announce(release: Release | undefined, env: Record<string, string> = {}, dryRun = false): Run {
+function announce(
+    release: Release | undefined,
+    env: Record<string, string> = {},
+    dryRun = false,
+    refusedOnPurpose = false
+): Run {
     const dir = join(runs, String(runCount++));
     mkdirSync(dir);
     const vars: Record<string, string> = {
@@ -151,9 +132,6 @@ function announce(release: Release | undefined, env: Record<string, string> = {}
         HOME: dir,
         TMPDIR: dir,
         FAKE_DIR: dir,
-        FAKE_MM_BASE: MATTERMOST.MATTERMOST_BASE_URL,
-        FAKE_MM_TOKEN: MATTERMOST.MATTERMOST_BOT_TOKEN,
-        FAKE_MM_CHANNEL: MATTERMOST.MATTERMOST_BOT_CHANNEL_ID,
         GITHUB_REPOSITORY: REPOSITORY,
         PACKAGE,
         NPM_WAIT_SECONDS: '0',
@@ -171,6 +149,10 @@ function announce(release: Release | undefined, env: Record<string, string> = {}
     vars.FAKE_GH_RELEASE = join(dir, 'gh-release.json');
     if (!dryRun) vars.RELEASE_TAG = release?.tag || 'v0.3.1';
     Object.assign(vars, env);
+    // The right requests: the release run reads back the release it made, by its tag, and a dry
+    // run the tag it is given or the latest release; npm is asked about the version announced.
+    vars.FAKE_GH_RELEASE_REF ??= vars.RELEASE_TAG ? `tags/${vars.RELEASE_TAG}` : 'latest';
+    vars.FAKE_NPM_VERSION ??= (vars.RELEASE_TAG || object.tag_name || '').replace(/^v/, '');
     const started = Date.now();
     const r = spawnSync('bash', [SCRIPT], { env: vars, encoding: 'utf8', cwd: dir });
     const seconds = (Date.now() - started) / 1000;
@@ -187,6 +169,7 @@ function announce(release: Release | undefined, env: Record<string, string> = {}
         curlCalls: (read('curl.calls') ?? '').split('\n').filter(Boolean).length,
         npmCalls: (read('npm.calls') ?? '').split('\n').filter(Boolean),
         ghArgs: read('gh.args')?.split('\n').filter(Boolean),
+        refused: expectNoRefusal(read('refused'), refusedOnPurpose),
         seconds,
     };
 }
@@ -466,10 +449,17 @@ describe('an announcement never fails a release', () => {
     });
 
     it('a request Mattermost refuses warns: a wrong token, a wrong channel', () => {
-        const token = announce({ tag: 'v0.3.1', notes: 'n' }, { MATTERMOST_BOT_TOKEN: 'another-token' });
-        const channel = announce({ tag: 'v0.3.1', notes: 'n' }, { MATTERMOST_BOT_CHANNEL_ID: 'another-channel' });
+        const token = announce({ tag: 'v0.3.1', notes: 'n' }, { MATTERMOST_BOT_TOKEN: 'another-token' }, false, true);
+        const channel = announce(
+            { tag: 'v0.3.1', notes: 'n' },
+            { MATTERMOST_BOT_CHANNEL_ID: 'another-channel' },
+            false,
+            true
+        );
         expect(token.output).toContain('(curl exit 0, HTTP 401)');
         expect(channel.output).toContain('(curl exit 0, HTTP 400)');
+        expect(token.refused).toEqual(['curl: Mattermost answered 401']);
+        expect(channel.refused).toEqual(['curl: Mattermost answered 400']);
     });
 
     it('with a secret missing it warns, naming it, and posts nothing, without waiting for npm', () => {
@@ -550,9 +540,6 @@ describe('a failed release posts a failure notice', () => {
                 HOME: dir,
                 TMPDIR: dir,
                 FAKE_DIR: dir,
-                FAKE_MM_BASE: MATTERMOST.MATTERMOST_BASE_URL,
-                FAKE_MM_TOKEN: MATTERMOST.MATTERMOST_BOT_TOKEN,
-                FAKE_MM_CHANNEL: MATTERMOST.MATTERMOST_BOT_CHANNEL_ID,
                 GITHUB_REPOSITORY: REPOSITORY,
                 GITHUB_RUN_ID: '4242',
                 PACKAGE,
@@ -572,6 +559,7 @@ describe('a failed release posts a failure notice', () => {
             curlCalls: (read('curl.calls') ?? '').split('\n').filter(Boolean).length,
             npmCalls: (read('npm.calls') ?? '').split('\n').filter(Boolean),
             ghCalled: read('gh.args') !== undefined,
+            refused: expectNoRefusal(read('refused'), false),
         };
     }
 
@@ -791,5 +779,157 @@ describe('the workflows', () => {
         for (const name of SECRET_NAMES) expect(env[name]).toBe(`\${{ secrets.${name} != '' }}`);
         expect(dryRun).not.toMatch(/secrets\.[A-Z_]+ \}\}/);
         expectWiredToScript(env);
+    });
+});
+
+// CONF-2 counts these tests only if the stand-ins refuse every request but the right one. Each
+// stand-in is called here directly: once with the right request, which it answers, then with near
+// misses, each of which it refuses and records.
+describe('the stand-ins refuse every request but the right one', () => {
+    function call(tool: string, args: string[], input = '') {
+        const dir = join(runs, String(runCount++));
+        mkdirSync(dir);
+        writeFileSync(join(dir, 'gh-release.json'), JSON.stringify({ tag_name: 'v0.3.1', body: 'n' }));
+        const r = spawnSync(join(shimDir, tool), args, {
+            encoding: 'utf8',
+            input,
+            env: {
+                PATH: process.env.PATH,
+                FAKE_DIR: dir,
+                FAKE_GH_RELEASE: join(dir, 'gh-release.json'),
+                FAKE_GH_RELEASE_REF: 'tags/v0.3.1',
+                FAKE_NPM_VERSION: '0.3.1',
+            },
+        });
+        const read = (f: string) => (existsSync(join(dir, f)) ? readFileSync(join(dir, f), 'utf8') : '');
+        return {
+            status: r.status,
+            stdout: r.stdout,
+            refused: read('refused').split('\n').filter(Boolean).length,
+            posts: read('posts').split('\n').filter(Boolean),
+        };
+    }
+
+    it('npm answers only a read of the version announced, with its flags', () => {
+        const flags = NPM_READ.split(' ');
+        expect(call('npm', ['view', `${PACKAGE}@0.3.1`, 'version', ...flags])).toMatchObject({
+            status: 0,
+            stdout: '0.3.1\n',
+            refused: 0,
+        });
+        for (const args of [
+            ['view', 'langsys-js-typescript@0.3.1', 'version', ...flags],
+            ['view', `${PACKAGE}@0.3.0`, 'version', ...flags],
+            ['view', `${PACKAGE}@0.3.1`, 'version'],
+            ['view', `${PACKAGE}@0.3.1`, 'version', '--fetch-retries=0', '--fetch-timeout=20000'],
+            ['view', `${PACKAGE}@0.3.1`, 'version', '--prefer-online', '--fetch-timeout=20000'],
+            ['view', `${PACKAGE}`, 'versions', '--json', ...flags],
+            ['publish', '--provenance'],
+        ]) {
+            expect(call('npm', args), args.join(' ')).toMatchObject({ status: 1, stdout: '', refused: 1 });
+        }
+    });
+
+    it('GitHub answers only a read of the release the run announces', () => {
+        const path = `repos/${REPOSITORY}/releases/tags/v0.3.1`;
+        expect(call('gh', ['api', path, '--jq', '.tag_name'])).toMatchObject({
+            status: 0,
+            stdout: '"v0.3.1"\n',
+            refused: 0,
+        });
+        for (const args of [
+            ['api', 'repos/langsys/langsys-js-react/releases/tags/v0.3.1', '--jq', '.'],
+            ['api', `repos/${REPOSITORY}/releases/tags/v0.3.0`, '--jq', '.'],
+            ['api', `repos/${REPOSITORY}/releases/latest`, '--jq', '.'],
+            ['api', path, '--jq', '.', '--method', 'DELETE'],
+            ['api', '--method', 'PATCH', path, '-f', 'body=x'],
+            ['release', 'view', 'v0.3.1', '--repo', REPOSITORY],
+        ]) {
+            expect(call('gh', args), args.join(' ')).toMatchObject({ status: 1, stdout: '', refused: 1 });
+        }
+    });
+
+    it('Mattermost answers 201 only to the bot’s post in the channel, and keeps only that post', () => {
+        const dir = join(runs, String(runCount++));
+        mkdirSync(dir);
+        const config = (url: string, token: string) => {
+            const file = join(dir, `config-${runCount++}`);
+            writeFileSync(
+                file,
+                `url = ${JSON.stringify(url)}\nheader = ${JSON.stringify(`Authorization: Bearer ${token}`)}\n`
+            );
+            return file;
+        };
+        const posts = `${MATTERMOST.MATTERMOST_BASE_URL}/posts`;
+        const right = config(posts, MATTERMOST.MATTERMOST_BOT_TOKEN);
+        const body = JSON.stringify({ channel_id: MATTERMOST.MATTERMOST_BOT_CHANNEL_ID, message: 'hello' });
+        const post = (method: string, file: string, type: string, payload: string) =>
+            call(
+                'curl',
+                [
+                    '-s',
+                    '-o',
+                    '/dev/null',
+                    '-w',
+                    '%{http_code}',
+                    '-X',
+                    method,
+                    '-H',
+                    type,
+                    '--data-binary',
+                    '@-',
+                    '-K',
+                    file,
+                ],
+                payload
+            );
+        expect(post('POST', right, 'Content-Type: application/json', body)).toMatchObject({
+            stdout: '201',
+            refused: 0,
+            posts: [body],
+        });
+        for (const [answer, request] of [
+            ['405', post('PUT', right, 'Content-Type: application/json', body)],
+            [
+                '404',
+                post(
+                    'POST',
+                    config(`${MATTERMOST.MATTERMOST_BASE_URL}/hooks/x`, MATTERMOST.MATTERMOST_BOT_TOKEN),
+                    'Content-Type: application/json',
+                    body
+                ),
+            ],
+            ['401', post('POST', config(posts, 'another-token'), 'Content-Type: application/json', body)],
+            ['415', post('POST', right, 'Content-Type: text/plain', body)],
+            [
+                '400',
+                post(
+                    'POST',
+                    right,
+                    'Content-Type: application/json',
+                    JSON.stringify({ channel_id: 'another-channel', message: 'hello' })
+                ),
+            ],
+            [
+                '400',
+                post(
+                    'POST',
+                    right,
+                    'Content-Type: application/json',
+                    JSON.stringify({ channel_id: MATTERMOST.MATTERMOST_BOT_CHANNEL_ID, message: 'hello', props: {} })
+                ),
+            ],
+            [
+                '400',
+                post(
+                    'POST',
+                    right,
+                    'Content-Type: application/json',
+                    JSON.stringify({ channel_id: MATTERMOST.MATTERMOST_BOT_CHANNEL_ID, message: 1 })
+                ),
+            ],
+        ] as const) {
+            expect(request).toMatchObject({ stdout: answer, refused: 1, posts: [] });
+        }
     });
 });

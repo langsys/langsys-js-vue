@@ -1672,6 +1672,142 @@ export const MUTATIONS = [
         ],
         check: vitest('src/block-vnodes.test.ts'),
     },
+
+    // CONF-2: the stand-ins for npm and GitHub refuse every request but the right one. Each of
+    // these sends a wrong request that a stand-in answering loosely would let through.
+    {
+        id: 'M289',
+        rules: 'REL-2',
+        what: 'publishes without provenance',
+        file: '.github/scripts/release-publish.sh',
+        edits: [{ find: 'elif ! npm publish --provenance; then', replace: 'elif ! npm publish; then' }],
+        check: vitest('src/release.test.ts'),
+    },
+    {
+        id: 'M290',
+        rules: 'REL-2',
+        what: "a re-run asks npm about another package's version",
+        file: '.github/scripts/release-publish.sh',
+        edits: [
+            {
+                find: '[ "$(npm view "$PACKAGE@$VERSION" version \\',
+                replace: '[ "$(npm view "langsys-js-typescript@$VERSION" version \\',
+            },
+        ],
+        check: vitest('src/release.test.ts'),
+    },
+    {
+        id: 'M291',
+        rules: 'REL-2',
+        what: "a re-run's read of npm may come from its cache",
+        file: '.github/scripts/release-publish.sh',
+        edits: [
+            {
+                find: '    --prefer-online --fetch-retries=0 --fetch-timeout=20000 2> /dev/null || true)',
+                replace: '    --fetch-retries=0 --fetch-timeout=20000 2> /dev/null || true)',
+            },
+        ],
+        check: vitest('src/release.test.ts'),
+    },
+    {
+        id: 'M292',
+        rules: 'REL-2',
+        what: "looks for the tag's release in whatever repository gh guesses",
+        file: '.github/scripts/release-publish.sh',
+        edits: [
+            {
+                find: 'if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName',
+                replace: 'if gh release view "$TAG" --json tagName',
+            },
+        ],
+        check: vitest('src/release.test.ts'),
+    },
+    {
+        id: 'M293',
+        rules: 'REL-2',
+        what: 'makes the release in whatever repository gh guesses',
+        file: '.github/scripts/release-publish.sh',
+        edits: [
+            {
+                find: 'gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target',
+                replace: 'gh release create "$TAG" --target',
+            },
+        ],
+        check: vitest('src/release.test.ts'),
+    },
+    {
+        id: 'M294',
+        rules: 'REL-2',
+        what: 'titles the release with the bare version',
+        file: '.github/scripts/release-publish.sh',
+        edits: [{ find: '--target "$head" --title "$TAG"', replace: '--target "$head" --title "$VERSION"' }],
+        check: vitest('src/release.test.ts'),
+    },
+    {
+        id: 'M295',
+        rules: 'REL-2',
+        what: "the plan reads another package's versions",
+        file: '.github/scripts/release-plan.sh',
+        edits: [
+            {
+                find: 'npm view "$PACKAGE" versions --json --prefer-online --fetch-retries=2',
+                replace: 'npm view "langsys-js-typescript" versions --json --prefer-online --fetch-retries=2',
+            },
+        ],
+        check: vitest('src/release.test.ts'),
+    },
+    {
+        id: 'M296',
+        rules: 'REL-2',
+        what: "the plan's read of npm's versions may come from its cache",
+        file: '.github/scripts/release-plan.sh',
+        edits: [
+            {
+                find: 'npm view "$PACKAGE" versions --json --prefer-online --fetch-retries=2',
+                replace: 'npm view "$PACKAGE" versions --json --fetch-retries=2',
+            },
+        ],
+        check: vitest('src/release.test.ts'),
+    },
+    {
+        id: 'M297',
+        rules: 'REL-2',
+        what: "reads another repository's merge settings",
+        file: '.github/scripts/check-merge-settings.sh',
+        edits: [
+            {
+                find: 'settings=$(gh api "repos/$repo" --jq',
+                replace: 'settings=$(gh api "repos/langsys/langsys-js-typescript" --jq',
+            },
+        ],
+        check: vitest('src/release.test.ts'),
+    },
+    {
+        id: 'M298',
+        rules: 'REL-2',
+        what: "reads another environment's deployment rules",
+        file: '.github/scripts/check-merge-settings.sh',
+        edits: [
+            {
+                find: 'policy=$(gh api "repos/$repo/environments/$environment" --jq',
+                replace: 'policy=$(gh api "repos/$repo/environments/production" --jq',
+            },
+        ],
+        check: vitest('src/release.test.ts'),
+    },
+    {
+        id: 'M299',
+        rules: 'REL-2',
+        what: 'reads whether main is protected with a write',
+        file: '.github/scripts/check-merge-settings.sh',
+        edits: [
+            {
+                find: 'allowed=$(gh api "repos/$repo/branches/main" --jq \'.protected\')',
+                replace: 'allowed=$(gh api "repos/$repo/branches/main" --jq \'.protected\' -X PUT)',
+            },
+        ],
+        check: vitest('src/release.test.ts'),
+    },
 ];
 
 /**
