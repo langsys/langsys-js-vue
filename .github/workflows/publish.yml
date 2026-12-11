@@ -1,34 +1,143 @@
-name: Publish to npm
+name: Release
+
+# Releases every push to main (spec REL-2) and announces the release in Langsys
+# Logs (spec REL-1), in one run: the tests (ci.yml), then the release job: the
+# version and summary (release-plan.sh), the npm publish and then the tag and
+# GitHub release (release-publish.sh), then the announcement
+# (announce-release.sh). The version comes from the Langsys API's markers on
+# the merge, such as [bump:minor] or [version:X.Y.Z], and lives in its tag
+# alone. A run that fails posts a failure notice in Langsys Logs. On a pull
+# request it is a dry run, which prints the version and summary the merge
+# would release.
+#
+# The file keeps the name publish.yml, which npm's trusted publisher for
+# langsys-js-vue names together with the npm-publish environment.
 
 on:
-  release:
-    types: [published]
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+# Pushes to main release one at a time and in order: each push's whole run,
+# its tests included, waits its turn in one queue, in the order it began
+# waiting, so each merge is released by its own run with its own markers,
+# counting from the tag the run before it pushed. A pull request's run is a
+# group of its own and never waits.
+concurrency:
+  group: ${{ github.event_name == 'push' && 'release' || github.run_id }}
+  queue: max
+
+permissions:
+  contents: read
 
 jobs:
-  publish:
+  dry-run:
+    name: Dry run
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Show what this merge would release
+        env:
+          PACKAGE: langsys-js-vue
+          DRY_RUN: 'true'
+        run: bash .github/scripts/release-plan.sh
+
+  ci:
+    name: Tests
+    if: github.event_name == 'push'
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    name: Release
+    if: github.event_name == 'push'
+    needs: ci
     runs-on: ubuntu-latest
     environment: npm-publish
     permissions:
-      contents: read
+      contents: write
       id-token: write
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
 
-      - uses: actions/setup-node@v5
+      - name: Work out the version and summary
+        id: plan
+        env:
+          PACKAGE: langsys-js-vue
+          RELEASE_SUMMARY_FILE: ${{ runner.temp }}/release-summary.md
+        run: bash .github/scripts/release-plan.sh
+
+      - name: Set up Node
+        if: steps.plan.outputs.release == 'true'
+        uses: actions/setup-node@v5
         with:
           node-version: 22
           registry-url: https://registry.npmjs.org
           cache: npm
 
       # OIDC trusted publishing (tokenless) requires npm >= 11.5.1; Node 22 ships npm 10.x.
-      - run: npm install -g npm@latest
+      - name: Install the latest npm
+        if: steps.plan.outputs.release == 'true'
+        run: npm install -g npm@latest
 
-      - run: npm ci
+      - name: Install dependencies
+        if: steps.plan.outputs.release == 'true'
+        run: npm ci
 
-      - run: npm run typecheck
+      - name: Publish to npm, then tag and release on GitHub
+        if: steps.plan.outputs.release == 'true'
+        env:
+          PACKAGE: langsys-js-vue
+          VERSION: ${{ steps.plan.outputs.version }}
+          TAG: ${{ steps.plan.outputs.tag }}
+          RELEASE_SUMMARY_FILE: ${{ runner.temp }}/release-summary.md
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/release-publish.sh
 
-      - run: npm test -- --run
+      # Announces the release in the Langsys Logs channel in Mattermost (spec
+      # REL-1) once npm lists the version, unless the merge carries
+      # [skip notification] without [notify]. It never fails the release.
+      - name: Announce the release in Langsys Logs
+        if: success() && steps.plan.outputs.release == 'true' && steps.plan.outputs.notify == 'true'
+        continue-on-error: true
+        timeout-minutes: 10
+        env:
+          PACKAGE: langsys-js-vue
+          RELEASE_TAG: ${{ steps.plan.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+          MATTERMOST_BASE_URL: ${{ secrets.MATTERMOST_BASE_URL }}
+          MATTERMOST_BOT_TOKEN: ${{ secrets.MATTERMOST_BOT_TOKEN }}
+          MATTERMOST_BOT_CHANNEL_ID: ${{ secrets.MATTERMOST_BOT_CHANNEL_ID }}
+        run: bash .github/scripts/announce-release.sh
 
-      - run: npm run build
+  # A run that failed, from its tests to its GitHub release, posts a failure
+  # notice in Langsys Logs (spec REL-1), whatever [skip notification] says,
+  # unless its merge carries [bump:none], which releases nothing. It never
+  # fails anything itself.
+  release-failed:
+    name: Failure notice
+    if: github.event_name == 'push' && failure()
+    needs: [ci, release]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
 
-      - run: npm publish --provenance
+      - name: Post the failure notice in Langsys Logs
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          PACKAGE: langsys-js-vue
+          FAILED_JOB: ${{ needs.ci.result == 'failure' && 'Tests' || 'Release' }}
+          RELEASE_VERSION: ${{ needs.release.outputs.version }}
+          MATTERMOST_BASE_URL: ${{ secrets.MATTERMOST_BASE_URL }}
+          MATTERMOST_BOT_TOKEN: ${{ secrets.MATTERMOST_BOT_TOKEN }}
+          MATTERMOST_BOT_CHANNEL_ID: ${{ secrets.MATTERMOST_BOT_CHANNEL_ID }}
+        run: bash .github/scripts/announce-release.sh

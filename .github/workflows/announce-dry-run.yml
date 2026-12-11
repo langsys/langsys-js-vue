@@ -1,0 +1,36 @@
+name: Release announcement (dry run)
+
+# Runs the release announcement (spec REL-1) without posting it: the same
+# script the release run in publish.yml runs, against the latest release on
+# every push and pull request, and by hand for a tag. It prints the payload,
+# which of the three Mattermost secrets are set, and whether npm lists the
+# version. It is handed only whether each secret is set, never a value.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag, such as v0.3.0 (empty for the latest release)
+        required: false
+        default: ''
+
+jobs:
+  dry-run:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Build the announcement without posting it
+        env:
+          DRY_RUN: 'true'
+          RELEASE_TAG: ${{ inputs.tag }}
+          PACKAGE: langsys-js-vue
+          MATTERMOST_BASE_URL: ${{ secrets.MATTERMOST_BASE_URL != '' }}
+          MATTERMOST_BOT_TOKEN: ${{ secrets.MATTERMOST_BOT_TOKEN != '' }}
+          MATTERMOST_BOT_CHANNEL_ID: ${{ secrets.MATTERMOST_BOT_CHANNEL_ID != '' }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/announce-release.sh
