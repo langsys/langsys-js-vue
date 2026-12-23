@@ -618,32 +618,16 @@ const locale = LangsysApp.detectPreferredLocale();
 // SSR (server route / middleware): parses Accept-Language
 const locale = LangsysApp.detectPreferredLocale(event.node.req.headers['accept-language']);
 
-// Matched against your app's supported locales
-const supportedLocales = (await LangsysApp.getLocalesFlat()).map((l) => l.code);
-const locale = LangsysApp.detectPreferredLocale(acceptLanguage, supportedLocales);
+// Matched against your project's locales, with a fallback for no match
+const supportedLocales = ['en-us', 'es-cr', 'fr-fr']; // the project's base and target locales in Langsys
+const locale = LangsysApp.detectPreferredLocale(acceptLanguage, supportedLocales) || 'en-us';
 ```
+
+List the locales your project translates into. `getLocalesFlat()` is every locale Langsys knows, so nearly any header matches one of them, and the catalog request for a locale the project doesn't have is refused.
 
 The matcher tries exact match first (e.g. `en-us`), then language-only (`en` matches `en-gb`), and is script-aware via CLDR likely-subtags (base SDK 0.3.0+): `zh-TW` matches `zh-Hant` and never falls back to `zh-Hans`. Matching is casing-insensitive on input, and results are always returned in the canonical lowercase form.
 
-**On no match, it does _not_ return `false`.** `false` is returned in exactly one case: no user preference could be detected at all (empty `Accept-Language`, no `navigator.languages`). When you pass `supportedLocales` and none of the user's preferences match, it falls back to **the user's own top preference**, canonicalized — an unsupported locale. So this is a trap:
-
-```typescript
-// WRONG — the || branch only fires when nothing was detected, never on a no-match,
-// so an unsupported locale propagates silently.
-const locale = LangsysApp.detectPreferredLocale(header, supported) || 'en-us';
-```
-
-Guard the result against your own list instead:
-
-```typescript
-import { canonicalizeLocale } from 'langsys-js-vue';
-
-// Canonicalize BOTH sides. `detected` comes back lowercase, so testing it against a
-// list holding `'en-US'` never matches and every user silently gets the fallback.
-const supported = supportedLocales.map(canonicalizeLocale);
-const detected = LangsysApp.detectPreferredLocale(header, supported);
-const locale = detected && supported.includes(detected) ? detected : 'en-us';
-```
+**On no match it returns `false`**, as it does when no preference can be detected at all (an empty `Accept-Language`, no `navigator.languages`), so `|| 'en-us'` covers both. The list may be in any casing, and the locale it returns is lowercase either way: `['en-US', 'es-ES']` gives `'es-es'` for a Mexican Spanish browser, so compare the result against lowercase.
 
 Without a `supportedLocales` list, it returns the user's first preference, or `false` when none can be detected.
 
