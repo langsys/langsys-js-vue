@@ -136,10 +136,13 @@ app.get('*', async (req, res) => {
     const { result: html, scope } = await renderInRequestScope({ locale: localeOf(req), url: req.originalUrl }, () =>
         renderToString(createSSRApp(App))
     );
-    res.send(page(html, JSON.stringify(scope.seed())));
+    // Escape `<`: the seed holds translations, and one holding `</script>` would end the page's script tag.
+    res.send(page(html, JSON.stringify(scope.seed()).replace(/</g, '\\u003c')));
     res.on('finish', () => void scope.close());
 });
 ```
+
+`page()` stands for your own HTML template, writing the seed into the page as `<script>window.__LANGSYS__ = …</script>`. The seed carries the catalog, text anyone who can edit a translation wrote, so write it only escaped as above: a translation holding `</script>` would otherwise end the script tag and run the rest as the page's own markup. `\u003c` reads back as `<` when the script runs.
 
 ```typescript
 // client entry
